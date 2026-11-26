@@ -42,6 +42,8 @@ melhores épocas, histórico, sementes) é gravado a cada época; fb_retoma cont
 Os recortes aleatórios do dataset não retomam a mesma sequência (o contador é por
 processo).
 
+2026.nov  mlabru  perda e realimentação pelo espaço da regressão (um.regressao), não
+                  pelo backend: o smaat com regressao = log usa log-cosh, como o rainnet
 2026.out  mlabru  rede colapsada (saída constante) no início do treino -> TreinoColapsou
 2026.out  mlabru  perda de regressão ponderada pela intensidade (PesoIntensidade);
                   seleção pela média móvel da métrica (media_metrica)
@@ -100,7 +102,7 @@ CI_VERSAO_RETOMADA = 1
 CT_HPARAMS_DA_RETOMADA = ("backend", "modo", "num_entradas", "num_alvos", "largura_base",
                           "recorte_px", "batch", "bins_dbz", "peso_bins", "blocos_por_nivel",
                           "kernels_per_layer", "reduction_ratio", "selecao",
-                          "media_metrica", "limites_peso_dbz", "peso_dbz")
+                          "media_metrica", "limites_peso_dbz", "peso_dbz", "regressao")
 
 # < logging >----------------------------------------------------------------------------
 
@@ -241,22 +243,23 @@ def calcula_perda(frede: nn.Module, fdct_lote: dict, fdct_hparams: dict,
         llogits = frede(fdct_lote["x"], fdct_lote["lead"])
         return fperda_bins(llogits, fdct_lote["y"])
 
+    ls_regressao = um.regressao(fdct_hparams)
     lperda_regressao = functools.partial(
-        perda_log_cosh if "rainnet" == ls_backend else perda_mse, fpeso=fpeso)
+        perda_log_cosh if um.CS_REGRESSAO_LOG == ls_regressao else perda_mse, fpeso=fpeso)
 
     if um.CS_MODO_RECURSIVO != fdct_hparams["modo"]:
         return lperda_regressao(frede(fdct_lote["x"]), fdct_lote["y"], fdct_lote["m"])
 
-    return perda_rollout(frede, fdct_lote, ls_backend, lperda_regressao)
+    return perda_rollout(frede, fdct_lote, ls_regressao, lperda_regressao)
 
 # -------------------------------------------------------------------------------------
-def realimenta(fprevisto: torch.Tensor, fs_backend: str) -> torch.Tensor:
+def realimenta(fprevisto: torch.Tensor, fs_regressao: str) -> torch.Tensor:
     """
     saída da rede no formato da entrada, como unt_dados.Transformacao*.realimenta na
-    inferência: rainnet já é log(R + 0.01), limitado à faixa física (senão diverge no
-    rollout); smaat sem chuva negativa.
+    inferência: em log já é log(R + 0.01), limitado à faixa física (senão diverge no
+    rollout); linear (R / escala) sem chuva negativa.
     """
-    if "smaat" == fs_backend:
+    if um.CS_REGRESSAO_LINEAR == fs_regressao:
         return fprevisto.clamp_min(0.0)
 
     lf_min, lf_max = ud.faixa_realimentacao_rainnet()
@@ -264,7 +267,7 @@ def realimenta(fprevisto: torch.Tensor, fs_backend: str) -> torch.Tensor:
     return fprevisto.clamp(lf_min, lf_max)
 
 # -------------------------------------------------------------------------------------
-def perda_rollout(frede: nn.Module, fdct_lote: dict, fs_backend: str,
+def perda_rollout(frede: nn.Module, fdct_lote: dict, fs_regressao: str,
                   fperda_regressao) -> torch.Tensor:
     """
     modo recursivo: t+1 realimentado nos K = y.shape[1] passos do lote (passos_rollout),
@@ -281,7 +284,7 @@ def perda_rollout(frede: nn.Module, fdct_lote: dict, fs_backend: str,
                                             fdct_lote["m"][:, li_passo:li_passo + 1]))
 
         if li_passo + 1 < li_passos:
-            lx = torch.cat([lx[:, 1:], realimenta(lprevisto, fs_backend).to(lx.dtype)], dim=1)
+            lx = torch.cat([lx[:, 1:], realimenta(lprevisto, fs_regressao).to(lx.dtype)], dim=1)
 
     return torch.stack(llst_perdas).mean()
 

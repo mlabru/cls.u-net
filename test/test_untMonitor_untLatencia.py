@@ -9,6 +9,7 @@ próprio unt_verify: janela móvel, contingência somada, alarme só com eventos
 suficientes, linha corrompida, <R>_<A>_monitor.json, códigos de saída) e do
 orçamento de latência (medição mínima e estimativas)
 
+2026.nov  mlabru  monitor por lead (por_lead da verificação tardia)
 2026.out  mlabru  initial version (Linux/Python)
 """
 # < imports >----------------------------------------------------------------------------
@@ -75,6 +76,48 @@ def test_monitor_alarma_backend_abaixo_da_persistencia(tmp_path):
     assert ["ruim"] == [la[0] for la in ldct["alarmes"]]
     assert 1.0 == ldct["rotulos"]["bom"]["pontuacao"]
     assert ldct["rotulos"]["persistencia"]["pontuacao"] > ldct["rotulos"]["ruim"]["pontuacao"]
+
+
+def _linha_com_leads(fi_target):
+    """
+    verificação tardia: no +1 "tardio" acerta em cheio; no +3 (lead do portão) não
+    prevê chuva nenhuma. O +2 não é julgado (fora de [promocao] passos).
+    """
+    lnp_obs = _campo(12)
+    lnp_vazio = _campo(0, -32.0)[None]
+    ldct_por_lead = {}
+
+    for li_lead, lnp_prev in ((1, lnp_obs[None]), (2, lnp_vazio), (3, lnp_vazio)):
+        lnp_prev = np.concatenate([lnp_prev] * li_lead)
+        ldct_por_lead[str(li_lead)] = ov.verifica_previsoes({"tardio": lnp_prev}, _campo(10),
+                                                            lnp_obs, li_lead)
+
+    ldct = dict(ldct_por_lead["1"])
+    ldct.update({"radar": "STI", "alcance": 250, "target": fi_target,
+                 "por_lead": ldct_por_lead})
+    return ldct
+
+
+def test_monitor_julga_os_leads_do_portao(tmp_path):
+    li_agora = 1_781_100_000
+    # linhas novas (com por_lead) e uma antiga (sem: conta só no +1)
+    llst = [_linha_com_leads(li_agora - 600 * li) for li in range(15)]
+    llst.append(_linha(li_agora - 600 * 15))
+    _historico(tmp_path / "out", llst)
+
+    assert nm.CI_COM_ALARME == nm.main(["-i", str(tmp_path / "out"), "--agora", str(li_agora)])
+
+    ldct = json.loads((tmp_path / "out" / "STI_250_monitor.json").read_text())
+    assert ["1", "2", "3"] == list(ldct["por_lead"])
+    assert 16 == ldct["por_lead"]["1"]["verificacoes"]
+    assert 15 == ldct["por_lead"]["3"]["verificacoes"]
+    # topo = lead +1, como antes
+    assert 1.0 == ldct["rotulos"]["tardio"]["pontuacao"]
+    # [promocao] passos = 3,6: julga +1 e +3 (o +6 não tem verificações)
+    assert ["1", "3"] == ldct["leads_julgados"]
+    # "tardio" bom no +1 e alarme no +3; o "ruim" da linha antiga alarma no +1 (como
+    # antes, min_verificacoes conta os eventos do par, não os de cada backend)
+    assert [["ruim", "1"], ["tardio", "3"]] == [[la[0], la[3]] for la in ldct["alarmes"]]
 
 
 def test_monitor_sem_eventos_suficientes_nao_julga(tmp_path):

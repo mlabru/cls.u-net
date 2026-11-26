@@ -8,6 +8,7 @@ testes unitários de untMakGIF (decisão de gerar/regenerar GIF por backend e
 orquestração de gera_gifs), com util.utl_gifs stubado via monkeypatch para
 não depender de imagens PNG reais
 
+2026.nov  mlabru  idade_minima nos argumentos de gera_gifs (--idade-minima)
 2026.out  mlabru  portado de 25.oflow; nomes dos backends trocados (pytorch, rainnet, smaat).
 
 2026.out  mlabru  GIF montado (backends lado a lado, carimbo)
@@ -92,7 +93,8 @@ def test_gera_gifs_pasta_plana_gera_um_unico_gif(monkeypatch, tmp_path):
                         lambda fpth_in, fpth_out: llst_calls.append((fpth_in, fpth_out)))
 
     largs = types.SimpleNamespace(image=str(lpth_image), saida=str(tmp_path / "saida"),
-                                  fname="nowcast.gif")
+                                  fname="nowcast.gif",
+                                  idade_minima=ng.CI_IDADE_MINIMA_FRAME_SEGUNDOS)
     ng.gera_gifs(largs)
 
     assert 1 == len(llst_calls)
@@ -107,7 +109,8 @@ def test_gera_gifs_pasta_inexistente_nao_levanta(monkeypatch, tmp_path):
                         lambda fpth_in, fpth_out: llst_calls.append((fpth_in, fpth_out)))
 
     largs = types.SimpleNamespace(image=str(tmp_path / "nao-existe"),
-                                  saida=str(tmp_path / "saida"), fname="nowcast.gif")
+                                  saida=str(tmp_path / "saida"), fname="nowcast.gif",
+                                  idade_minima=ng.CI_IDADE_MINIMA_FRAME_SEGUNDOS)
     ng.gera_gifs(largs)
 
     # uso antigo: mesmo sem a pasta existir, tenta gerar um único GIF
@@ -128,7 +131,8 @@ def test_gera_gifs_gera_um_gif_por_backend(monkeypatch, tmp_path):
                         lambda fpth_in, fpth_out: llst_calls.append((fpth_in, fpth_out)))
 
     largs = types.SimpleNamespace(image=str(lpth_base), saida=str(tmp_path / "saida"),
-                                  fname="nowcast.gif")
+                                  fname="nowcast.gif",
+                                  idade_minima=ng.CI_IDADE_MINIMA_FRAME_SEGUNDOS)
     ng.gera_gifs(largs)
 
     assert 2 == len(llst_calls)
@@ -156,7 +160,8 @@ def test_gera_gifs_falha_em_um_backend_nao_impede_os_demais(monkeypatch, tmp_pat
     monkeypatch.setattr(ng, "gera_gif_do_diretorio", _falso_gera_gif_do_diretorio)
 
     largs = types.SimpleNamespace(image=str(lpth_base), saida=str(tmp_path / "saida"),
-                                  fname="nowcast.gif")
+                                  fname="nowcast.gif",
+                                  idade_minima=ng.CI_IDADE_MINIMA_FRAME_SEGUNDOS)
     ng.gera_gifs(largs)
 
     # pytorch concluiu apesar da falha em rainnet
@@ -175,7 +180,8 @@ def test_gera_gifs_ignora_subdiretorios_sem_png(monkeypatch, tmp_path):
                         lambda fpth_in, fpth_out: llst_calls.append(fpth_in.name))
 
     largs = types.SimpleNamespace(image=str(lpth_base), saida=str(tmp_path / "saida"),
-                                  fname="nowcast.gif")
+                                  fname="nowcast.gif",
+                                  idade_minima=ng.CI_IDADE_MINIMA_FRAME_SEGUNDOS)
     ng.gera_gifs(largs)
 
     assert ["pytorch"] == llst_calls
@@ -276,7 +282,8 @@ def test_gera_gifs_por_backend_tambem_gera_o_montado(monkeypatch, tmp_path):
     monkeypatch.setattr(ng, "gera_gif_do_diretorio", lambda fpth_in, fpth_out: None)
 
     largs = types.SimpleNamespace(image=str(lpth_base), saida=str(tmp_path / "saida"),
-                                  fname="CGU_250_now.gif")
+                                  fname="CGU_250_now.gif",
+                                  idade_minima=ng.CI_IDADE_MINIMA_FRAME_SEGUNDOS)
     ng.gera_gifs(largs)
 
     # sem referencia.json: sai assim mesmo, só com o passo carimbado

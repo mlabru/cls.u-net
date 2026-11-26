@@ -13,10 +13,12 @@ fluxo de main():
   1. confere o candidato: arquivo em <modelos>/<backend>/, do backend certo (.json ao
      lado, gravado pelo untTrain);
   2. lê o comparacao.json do untEval e confere que ele avaliou ESTE candidato (sob
-     --rotulo, sha256 igual), o atual.pt de agora (se houver) e a persistência, no
+     --rotulo, sha256 igual), o atual.pt de agora (se houver), a referencia.pt (se
+     houver e for outro arquivo, sob <backend>_referencia) e a persistência, no
      conjunto exigido ([promocao] split);
   3. julga ([promocao]): em cada passo, CSI e FSS (limiar/escala do config) do
-     candidato >= os do atual - tolerancia e > os da persistência + margem; o mesmo
+     candidato >= os do atual - tolerancia, >= os da referência - tolerancia e > os da
+     persistência + margem; o mesmo
      critério em cada par radar/alcance (resultados_por_par, pares com ao menos
      min_janelas_par janelas) gera só ALERTAS: o agregado é dominado pelos pares com
      mais eco e pode esconder a piora de um radar, mas um par sozinho tem poucos
@@ -24,11 +26,21 @@ fluxo de main():
      intervalo do bootstrap por bloco (unt_bootstrap) da diferença candidato -
      persistência precisa ficar acima da margem;
   4. aprovado (ou --forca): anterior.pt <- o atual, atual.pt <- o candidato (trocas
-     atômicas de link; o cron pega o novo na próxima passada);
+     atômicas de link; o cron pega o novo na próxima passada); referencia.pt <- o
+     candidato se ele supera a referência SEM tolerância (CSI e FSS >= em todos os
+     passos), senão fica onde estava (sem referencia.pt ainda: passa a ser o atual de
+     antes);
   5. registra a decisão (promove, recusa, reverte) em
      <modelos>/<backend>/promocoes.jsonl (com os alertas por par).
 
---reverte troca atual.pt e anterior.pt (rollback), também registrado.
+--reverte troca atual.pt e anterior.pt (rollback), também registrado; não mexe na
+referencia.pt.
+
+referência: com a tolerância medida só contra o atual, cada promoção pode perder até
+`tolerancia` e a perda se acumula ciclo a ciclo. A nota de um ciclo antigo não serve de
+referência (cada ciclo gera um manifesto novo, com outro conjunto de teste); por isso a
+referencia.pt é REAVALIADA no teste de cada ciclo (unt_treino.sh a passa ao untEval
+quando ela não é o próprio atual.pt) e a perda acumulada fica limitada a uma tolerância.
 
 código de saída: 0 se promoveu, reverteu ou o candidato já era o atual; 1 se recusou
 ou falhou.
@@ -39,6 +51,7 @@ $ python untPromove.py -b rainnet --candidato data/modelos/rainnet/rainnet_<UTC>
                        [--config config.ini] [--forca]
 $ python untPromove.py -b rainnet --reverte [--modelos-dir ./data/modelos]
 
+2026.nov  mlabru  referencia.pt: o melhor já promovido; candidato >= referência - tolerancia
 2026.out  mlabru  [promocao] significancia: IC do bootstrap por bloco (somas_por_bloco)
 2026.out  mlabru  alertas por par radar/alcance (resultados_por_par do untEval)
 2026.out  mlabru  initial version (Linux/Python)
@@ -68,6 +81,10 @@ CS_ARQUIVO_REGISTRO = "promocoes.jsonl"
 
 # rótulo da persistência no comparacao.json (o mesmo de untEval.CS_PERSISTENCIA)
 CS_PERSISTENCIA = "persistencia"
+
+# sufixo do rótulo da referencia.pt no comparacao.json (untEval --checkpoint
+# <backend>_referencia=...), quando ela não é o próprio atual.pt
+CS_SUFIXO_REFERENCIA = "_referencia"
 
 # < logging >----------------------------------------------------------------------------
 
@@ -178,12 +195,14 @@ def metricas_do_passo(fdct_resultados: dict, fs_rotulo: str, fi_passo: int,
 # -------------------------------------------------------------------------------------
 def _compara_passo(fi_passo: int, fdct_candidato: dict, fdct_atual: typing.Optional[dict],
                    fdct_persistencia: dict, fcriterio: SCriterio,
-                   fb_ignora_indefinidos: bool=False) -> list:
+                   fb_ignora_indefinidos: bool=False,
+                   fdct_referencia: typing.Optional[dict]=None) -> list:
     """
     motivos de recusa num passo (lista vazia = passa).
 
     :param fb_ignora_indefinidos: métrica indefinida não é motivo (num par, falta de
                                   eventos não é piora)
+    :param fdct_referencia: métricas da referencia.pt, quando ela não é o atual
     """
     llst_motivos = []
 
@@ -213,11 +232,18 @@ def _compara_passo(fi_passo: int, fdct_candidato: dict, fdct_atual: typing.Optio
             llst_motivos.append(f"passo {fi_passo}: {ls_metrica} {lf_cand:.3f} abaixo do "
                                 f"atual {lf_atual:.3f} (-{fcriterio.tolerancia})")
 
+        lf_ref = None if fdct_referencia is None else fdct_referencia[ls_metrica]
+
+        if lf_ref is not None and lf_cand < lf_ref - fcriterio.tolerancia:
+            llst_motivos.append(f"passo {fi_passo}: {ls_metrica} {lf_cand:.3f} abaixo da "
+                                f"referência {lf_ref:.3f} (-{fcriterio.tolerancia})")
+
     return llst_motivos
 
 # -------------------------------------------------------------------------------------
 def julga(fdct_resultados: dict, fs_rotulo: str, fs_rotulo_atual: typing.Optional[str],
-          fcriterio: SCriterio, fb_ignora_indefinidos: bool=False) -> SJulgamento:
+          fcriterio: SCriterio, fb_ignora_indefinidos: bool=False,
+          fs_rotulo_referencia: typing.Optional[str]=None) -> SJulgamento:
     """
     passo 3: o portão.
 
@@ -226,6 +252,8 @@ def julga(fdct_resultados: dict, fs_rotulo: str, fs_rotulo_atual: typing.Optiona
     :param fs_rotulo_atual: rótulo do atual (None = não há atual.pt)
     :param fcriterio: [promocao]
     :param fb_ignora_indefinidos: ver _compara_passo
+    :param fs_rotulo_referencia: rótulo da referência (None = sem referencia.pt, ou ela
+                                 é o próprio atual)
 
     :returns: SJulgamento
     """
@@ -236,15 +264,20 @@ def julga(fdct_resultados: dict, fs_rotulo: str, fs_rotulo_atual: typing.Optiona
         ldct_cand = metricas_do_passo(fdct_resultados, fs_rotulo, li_passo, fcriterio)
         ldct_pers = metricas_do_passo(fdct_resultados, CS_PERSISTENCIA, li_passo, fcriterio)
         ldct_atual = None
+        ldct_ref = None
 
         if fs_rotulo_atual is not None:
             ldct_atual = metricas_do_passo(fdct_resultados, fs_rotulo_atual, li_passo, fcriterio)
 
+        if fs_rotulo_referencia is not None:
+            ldct_ref = metricas_do_passo(fdct_resultados, fs_rotulo_referencia, li_passo,
+                                         fcriterio)
+
         ldct_metricas[str(li_passo)] = {"candidato": ldct_cand, "atual": ldct_atual,
-                                        CS_PERSISTENCIA: ldct_pers}
+                                        "referencia": ldct_ref, CS_PERSISTENCIA: ldct_pers}
 
         llst_motivos += _compara_passo(li_passo, ldct_cand, ldct_atual, ldct_pers, fcriterio,
-                                       fb_ignora_indefinidos)
+                                       fb_ignora_indefinidos, ldct_ref)
 
     return SJulgamento(not llst_motivos, llst_motivos, ldct_metricas)
 
@@ -370,7 +403,8 @@ def confere_avaliacao(fdct_comparacao: dict, fs_rotulo: str, fpth_candidato: pat
                       fpth_atual: typing.Optional[pathlib.Path], fs_backend: str,
                       fcriterio: SCriterio) -> typing.Optional[str]:
     """
-    passo 2: a avaliação é deste candidato, do atual.pt de agora e do conjunto exigido.
+    passo 2: a avaliação é deste candidato, do atual.pt de agora e do conjunto exigido
+    (a referência é conferida à parte, em confere_referencia).
 
     :returns: rótulo do atual no comparacao.json (None sem atual.pt)
 
@@ -400,6 +434,35 @@ def confere_avaliacao(fdct_comparacao: dict, fs_rotulo: str, fpth_candidato: pat
         raise ValueError(f"atual.pt de {fs_backend} mudou depois da avaliação; reavalie")
 
     return fs_backend
+
+# -------------------------------------------------------------------------------------
+def confere_referencia(fdct_comparacao: dict, fpth_referencia: typing.Optional[pathlib.Path],
+                       fpth_atual: typing.Optional[pathlib.Path],
+                       fs_backend: str) -> typing.Optional[str]:
+    """
+    passo 2, referência: sem referencia.pt, ou com ela apontando para o próprio atual,
+    não há o que conferir (o atual já é julgado). Senão, a avaliação precisa tê-la
+    reavaliado neste conjunto, sob <backend>_referencia e com o mesmo sha256.
+
+    :returns: rótulo da referência no comparacao.json (None = não julgar à parte)
+
+    :raises ValueError: com o motivo
+    """
+    if fpth_referencia is None or fpth_referencia == fpth_atual:
+        return None
+
+    ls_rotulo = f"{fs_backend}{CS_SUFIXO_REFERENCIA}"
+    ldct_desempenho = fdct_comparacao.get("desempenho", {})
+
+    if ls_rotulo not in ldct_desempenho:
+        raise ValueError(f"a avaliação não inclui a referencia.pt ({fpth_referencia.name}); "
+                         f"untEval --checkpoint {ls_rotulo}=<referencia.pt>")
+
+    if ldct_desempenho[ls_rotulo].get("sha256") != um.sha256_de_arquivo(fpth_referencia):
+        raise ValueError(f"a avaliação de '{ls_rotulo}' não é de {fpth_referencia.name} "
+                         f"(sha256 diferente)")
+
+    return ls_rotulo
 
 # < links >------------------------------------------------------------------------------
 
@@ -433,6 +496,52 @@ def promove(fpth_candidato: pathlib.Path, fs_modelos_dir: str, fs_backend: str) 
         _preserva_como_anterior(lpth_atual)
 
     um.aponta_link(fpth_candidato, um.CS_CHECKPOINT_ATUAL)
+
+# -------------------------------------------------------------------------------------
+def supera_referencia(fdct_metricas: dict) -> bool:
+    """
+    o candidato supera a referência SEM tolerância: CSI e FSS definidos e >= os dela em
+    todos os passos julgados. Sem métricas da referência (não havia nenhuma), supera.
+
+    :param fdct_metricas: SJulgamento.metricas (passo -> {"candidato", "referencia", ...})
+    """
+    if not fdct_metricas:
+        return False
+
+    for ldct_passo in fdct_metricas.values():
+        ldct_ref = ldct_passo.get("referencia")
+
+        if ldct_ref is None:
+            continue
+
+        for ls_metrica in ("csi", "fss"):
+            lf_cand = ldct_passo["candidato"][ls_metrica]
+            lf_ref = ldct_ref[ls_metrica]
+
+            if lf_cand is None or lf_ref is None or lf_cand < lf_ref:
+                return False
+
+    return True
+
+# -------------------------------------------------------------------------------------
+def atualiza_referencia(fpth_candidato: pathlib.Path,
+                        fpth_referencia: typing.Optional[pathlib.Path],
+                        fb_supera: bool) -> typing.Optional[str]:
+    """
+    passo 4, depois da promoção: referencia.pt <- candidato se ele supera a referência;
+    senão ela fica onde estava. A referência anterior (fpth_referencia) é a
+    referencia.pt, ou, se ela ainda não existe, o atual de antes da promoção.
+
+    :returns: nome do arquivo para o qual referencia.pt aponta agora (None = nenhum)
+    """
+    if fb_supera or fpth_referencia is None:
+        um.aponta_link(fpth_candidato, um.CS_CHECKPOINT_REFERENCIA)
+        return fpth_candidato.name
+
+    if not (fpth_referencia.parent / um.CS_CHECKPOINT_REFERENCIA).exists():
+        um.aponta_link(fpth_referencia, um.CS_CHECKPOINT_REFERENCIA)
+
+    return fpth_referencia.name
 
 # -------------------------------------------------------------------------------------
 def reverte(fs_modelos_dir: str, fs_backend: str) -> tuple:
@@ -525,9 +634,12 @@ def _main_reverte(fargs: argparse.Namespace) -> int:
 
 # -------------------------------------------------------------------------------------
 def _julga_avaliacao(fargs: argparse.Namespace, fpth_candidato: pathlib.Path,
-                     fpth_atual: typing.Optional[pathlib.Path]) -> SJulgamento:
+                     fpth_atual: typing.Optional[pathlib.Path],
+                     fpth_referencia: typing.Optional[pathlib.Path]=None) -> SJulgamento:
     """
     passos 2 e 3. Erro de conferência vira recusa (com --forca, só aviso).
+
+    :param fpth_referencia: referência efetiva (referencia.pt, ou o atual sem ela)
     """
     if fargs.avaliacao is None:
         return SJulgamento(False, ["sem --avaliacao (comparacao.json do untEval)"], {})
@@ -539,12 +651,20 @@ def _julga_avaliacao(fargs: argparse.Namespace, fpth_candidato: pathlib.Path,
         ldct_comparacao = json.loads(pathlib.Path(fargs.avaliacao).read_text())
         ls_rotulo_atual = confere_avaliacao(ldct_comparacao, ls_rotulo, fpth_candidato,
                                             fpth_atual, fargs.backend, lcriterio)
+        ls_rotulo_ref = confere_referencia(ldct_comparacao, fpth_referencia, fpth_atual,
+                                           fargs.backend)
 
     except (OSError, ValueError) as le_erro:
         return SJulgamento(False, [str(le_erro)], {})
 
+    # a referência que é o próprio atual já é julgada como atual; para supera_referencia,
+    # as métricas dela são as do atual
     ljulgamento = julga(ldct_comparacao.get("resultados", {}), ls_rotulo, ls_rotulo_atual,
-                        lcriterio)
+                        lcriterio, fs_rotulo_referencia=ls_rotulo_ref)
+
+    if ls_rotulo_ref is None and ls_rotulo_atual is not None:
+        for ldct_passo in ljulgamento.metricas.values():
+            ldct_passo["referencia"] = ldct_passo["atual"]
 
     if lcriterio.significancia:
         llst_motivos, ldct_intervalos = julga_significancia(ldct_comparacao, ls_rotulo,
@@ -602,13 +722,19 @@ def main(flst_argv: typing.Optional[list]=None) -> int:
         M_LOG.info(f"[=] {lpth_candidato.name} já é o atual.pt de {largs.backend}.")
         return 0
 
+    # referência efetiva: referencia.pt, ou o atual enquanto ela não existe
+    lpth_link_ref = um.caminho_checkpoint_referencia(largs.modelos_dir, largs.backend)
+    lpth_referencia = lpth_link_ref.resolve() if lpth_link_ref.exists() else lpth_atual
+
     # 2-3. avaliação e portão
-    ljulgamento = _julga_avaliacao(largs, lpth_candidato, lpth_atual)
+    ljulgamento = _julga_avaliacao(largs, lpth_candidato, lpth_atual, lpth_referencia)
     ldct_alertas = ljulgamento.alertas_por_par or {}
     _avisa_alertas_por_par(ldct_alertas)
 
     ldct_registro = {"candidato": lpth_candidato.name,
                      "atual_antes": None if lpth_atual is None else lpth_atual.name,
+                     "referencia_antes": (None if lpth_referencia is None
+                                          else lpth_referencia.name),
                      "avaliacao": largs.avaliacao,
                      "forcado": False,
                      "motivos": ljulgamento.motivos,
@@ -631,7 +757,13 @@ def main(flst_argv: typing.Optional[list]=None) -> int:
 
     # 4-5. promoção
     promove(lpth_candidato, largs.modelos_dir, largs.backend)
+    ldct_registro["referencia"] = atualiza_referencia(lpth_candidato, lpth_referencia,
+                                                      supera_referencia(ljulgamento.metricas))
     registra(largs.modelos_dir, largs.backend, {"acao": "promove", **ldct_registro})
+
+    if ldct_registro["referencia"] != lpth_candidato.name:
+        M_LOG.info(f"[=] {largs.backend}: referencia.pt mantida em "
+                   f"{ldct_registro['referencia']} (o candidato não a supera em tudo).")
 
     M_LOG.info(f"[✓] {largs.backend}: atual.pt -> {lpth_candidato.name}"
                f"{'' if lpth_atual is None else f' (anterior.pt -> {lpth_atual.name})'}.")

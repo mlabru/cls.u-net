@@ -19,11 +19,15 @@ checkpoint (torch.save de um dicionário; carrega em CPU com map_location):
    "escopo", "manifesto_sha256", "git_commit"}  (os três últimos a partir da versão 2)
 gravado em <modelos>/<backend>/<backend>_<AAAAMMDDhhmmss>.pt. O link simbólico
 <modelos>/<backend>/atual.pt (o que untMain/untEval usam) só muda na PROMOÇÃO
-(untPromove, ou untTrain --promove em dev); anterior.pt guarda o promovido antes dele.
+(untPromove, ou untTrain --promove em dev); anterior.pt guarda o promovido antes dele;
+referencia.pt, o melhor já promovido (o portão não deixa o atual cair abaixo dele).
 
 escopo: os pares radar/alcance do manifesto de treino. O untMain só roda um backend num
 par coberto pelo escopo do seu atual.pt (lido do .json ao lado, sem carregar os pesos).
 
+2026.nov  mlabru  link referencia.pt (caminho_checkpoint_referencia)
+2026.nov  mlabru  hparam regressao do smaat (linear = artigo, log = log(R + 0.01) com
+                  log-cosh, como o rainnet); regressao()
 2026.out  mlabru  hparams passos_colapso, tentativas_colapso
 2026.out  mlabru  hparams media_metrica e, em rainnet/smaat, limites_peso_dbz/peso_dbz
 2026.out  mlabru  hparam max_nao_finitos
@@ -73,6 +77,10 @@ CT_VERSOES_LIDAS = (1, 2)
 CS_CHECKPOINT_ATUAL = "atual.pt"
 CS_CHECKPOINT_ANTERIOR = "anterior.pt"
 
+# nome do link para o melhor checkpoint já promovido (portão do untPromove: sem ele, a
+# tolerância contra o atual deixaria a qualidade cair um pouco a cada ciclo)
+CS_CHECKPOINT_REFERENCIA = "referencia.pt"
+
 # estratégias de previsão
 CS_MODO_RECURSIVO = "recursivo"
 CS_MODO_DIRETO = "direto"
@@ -84,6 +92,11 @@ CS_SELECAO_PERDA = "perda"
 
 # peso_bins calculado das frequências do treino
 CS_PESO_BINS_AUTO = "auto"
+
+# espaço da regressão (rainnet/smaat): R / escala_mm_h com MSE, ou log(R + 0.01) com
+# log-cosh
+CS_REGRESSAO_LINEAR = "linear"
+CS_REGRESSAO_LOG = "log"
 
 # < logging >----------------------------------------------------------------------------
 
@@ -168,6 +181,7 @@ def hiperparametros(fconfig: uc.SConfig, fs_backend: str, fi_num_entradas: int,
         ldct["kernels_per_layer"] = fconfig.inteiro("smaat", "kernels_per_layer")
         ldct["reduction_ratio"] = fconfig.inteiro("smaat", "reduction_ratio")
         ldct["modo"] = fconfig.texto("smaat", "modo")
+        ldct["regressao"] = fconfig.texto("smaat", "regressao")
 
     else:
         ldct["modo"] = CS_MODO_RECURSIVO
@@ -200,6 +214,11 @@ def _valida(fdct_hparams: dict) -> None:
     """
     if fdct_hparams["modo"] not in (CS_MODO_RECURSIVO, CS_MODO_DIRETO, CS_MODO_LEAD):
         raise ValueError(f"modo inválido: {fdct_hparams['modo']}")
+
+    if fdct_hparams.get("regressao", CS_REGRESSAO_LINEAR) not in (CS_REGRESSAO_LINEAR,
+                                                                 CS_REGRESSAO_LOG):
+        raise ValueError(f"regressao inválida: {fdct_hparams['regressao']} "
+                         f"({CS_REGRESSAO_LINEAR} ou {CS_REGRESSAO_LOG})")
 
     if fdct_hparams["selecao"] not in (CS_SELECAO_METRICA, CS_SELECAO_PERDA):
         raise ValueError(f"selecao inválida: {fdct_hparams['selecao']} "
@@ -270,13 +289,30 @@ def _valida_peso_dbz(fdct_hparams: dict) -> None:
 
 # < construção >-------------------------------------------------------------------------
 
-def transformacao_padrao(fdct_hparams: dict):
+def regressao(fdct_hparams: dict) -> typing.Optional[str]:
     """
-    a transformação de dados do backend (unt_dados), a partir dos hiperparâmetros.
+    espaço da regressão do backend: rainnet sempre log; smaat pelo hparam regressao
+    (checkpoints sem ele: linear, o do artigo); pytorch (classes) None.
     """
     ls_backend = fdct_hparams["backend"]
 
     if "rainnet" == ls_backend:
+        return CS_REGRESSAO_LOG
+
+    if "smaat" == ls_backend:
+        return fdct_hparams.get("regressao", CS_REGRESSAO_LINEAR)
+
+    return None
+
+# -------------------------------------------------------------------------------------
+def transformacao_padrao(fdct_hparams: dict):
+    """
+    a transformação de dados do backend (unt_dados), a partir dos hiperparâmetros. O
+    smaat com regressao = log usa a do rainnet (log(R + 0.01)).
+    """
+    ls_backend = fdct_hparams["backend"]
+
+    if CS_REGRESSAO_LOG == regressao(fdct_hparams):
         return ud.TransformacaoRainNet()
 
     if "smaat" == ls_backend:
@@ -342,6 +378,13 @@ def caminho_checkpoint_anterior(fs_modelos_dir: str, fs_backend: str) -> pathlib
     <modelos>/<backend>/anterior.pt
     """
     return pathlib.Path(fs_modelos_dir) / fs_backend / CS_CHECKPOINT_ANTERIOR
+
+# -------------------------------------------------------------------------------------
+def caminho_checkpoint_referencia(fs_modelos_dir: str, fs_backend: str) -> pathlib.Path:
+    """
+    <modelos>/<backend>/referencia.pt
+    """
+    return pathlib.Path(fs_modelos_dir) / fs_backend / CS_CHECKPOINT_REFERENCIA
 
 # -------------------------------------------------------------------------------------
 def aponta_link(fpth_checkpoint: pathlib.Path, fs_nome_link: str) -> None:

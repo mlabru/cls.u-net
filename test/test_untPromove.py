@@ -10,6 +10,7 @@ sha256, conjunto, atual desatualizado), dos alertas por par radar/alcance e das
 trocas atual/anterior, com checkpoints falsos (bytes + .json) e comparacao.json
 sintéticos
 
+2026.nov  mlabru  referencia.pt (melhor já promovido) no portão
 2026.out  mlabru  significância (bootstrap de somas_por_bloco)
 2026.out  mlabru  alertas por par (resultados_por_par)
 2026.out  mlabru  initial version (Linux/Python)
@@ -363,5 +364,122 @@ def test_reverte_sem_links_troca_copias(tmp_path):
 
     assert "velho" == (lpth_dir / um.CS_CHECKPOINT_ATUAL).read_text()
     assert "novo" == (lpth_dir / um.CS_CHECKPOINT_ANTERIOR).read_text()
+
+# < referência (melhor já promovido) >---------------------------------------------------
+
+def _referencia(fpth_m, fs_backend):
+    lpth = um.caminho_checkpoint_referencia(str(fpth_m), fs_backend)
+    return lpth.resolve().name if lpth.exists() else None
+
+
+def _sha(fpth):
+    return {"sha256": um.sha256_de_arquivo(fpth)}
+
+
+def test_julga_referencia_limita_a_perda_acumulada():
+    # dentro da tolerância contra o atual, mas abaixo da referência - tolerância
+    ldct = _resultados({"c": (0.485, 0.7), "a": (0.495, 0.7), "r": (0.5, 0.7),
+                        "persistencia": (0.3, 0.5)})
+
+    assert np_.julga(ldct, "c", "a", _criterio(tolerancia=0.01)).aprovado
+
+    lj = np_.julga(ldct, "c", "a", _criterio(tolerancia=0.01), fs_rotulo_referencia="r")
+    assert not lj.aprovado
+    assert all("abaixo da referência" in ls for ls in lj.motivos)
+    assert 0.5 == lj.metricas["3"]["referencia"]["csi"]
+
+
+def test_supera_referencia_sem_tolerancia():
+    def _metricas(lt_cand, lt_ref):
+        ldct_ref = None if lt_ref is None else dict(zip(("csi", "fss"), lt_ref))
+        return {"3": {"candidato": dict(zip(("csi", "fss"), lt_cand)),
+                      "referencia": ldct_ref}}
+
+    assert np_.supera_referencia(_metricas((0.5, 0.7), (0.5, 0.7)))
+    assert not np_.supera_referencia(_metricas((0.5, 0.69), (0.5, 0.7)))
+    assert not np_.supera_referencia(_metricas((None, 0.7), (0.5, 0.7)))
+    # sem referência nenhuma: supera; sem métricas (--forca sem avaliação): não
+    assert np_.supera_referencia(_metricas((0.5, 0.7), None))
+    assert not np_.supera_referencia({})
+
+
+def test_main_primeira_promocao_cria_referencia(tmp_path):
+    lpth_m = tmp_path / "m"
+    lpth_c = _checkpoint_falso(lpth_m, "smaat", "smaat_1.pt")
+    lpth_aval = _comparacao(tmp_path, _resultados({"smaat_candidato": (0.5, 0.7),
+                                                   "persistencia": (0.3, 0.5)}),
+                            {"smaat_candidato": _sha(lpth_c)})
+
+    assert 0 == np_.main(["-b", "smaat", "--candidato", str(lpth_c), "--avaliacao",
+                          str(lpth_aval), "--modelos-dir", str(lpth_m)])
+    assert "smaat_1.pt" == _referencia(lpth_m, "smaat")
+
+
+def test_main_referencia_segue_o_candidato_so_quando_ele_supera(tmp_path):
+    lpth_m = tmp_path / "m"
+    lpth_a = _checkpoint_falso(lpth_m, "smaat", "smaat_1.pt", "velho")
+    um.aponta_link(lpth_a, um.CS_CHECKPOINT_ATUAL)
+    lpth_c = _checkpoint_falso(lpth_m, "smaat", "smaat_2.pt", "novo")
+    llst_args = ["-b", "smaat", "--candidato", str(lpth_c), "--modelos-dir", str(lpth_m)]
+
+    # sem referencia.pt: a referência efetiva é o atual. Candidato um pouco pior (dentro
+    # da tolerância) é promovido, e a referência fica no atual de antes
+    lpth_aval = _comparacao(tmp_path, _resultados({"smaat_candidato": (0.495, 0.7),
+                                                   "smaat": (0.5, 0.7),
+                                                   "persistencia": (0.3, 0.5)}),
+                            {"smaat_candidato": _sha(lpth_c), "smaat": _sha(lpth_a)})
+
+    assert 0 == np_.main(llst_args + ["--avaliacao", str(lpth_aval)])
+    assert "smaat_2.pt" == um.caminho_checkpoint_atual(str(lpth_m), "smaat").resolve().name
+    assert "smaat_1.pt" == _referencia(lpth_m, "smaat")
+
+    ldct = json.loads((lpth_m / "smaat" / np_.CS_ARQUIVO_REGISTRO).read_text())
+    assert "smaat_1.pt" == ldct["referencia_antes"] == ldct["referencia"]
+
+    # agora a referência (smaat_1) não é o atual (smaat_2): um 3º candidato dentro da
+    # tolerância do atual, mas abaixo da referência - tolerância, é recusado
+    lpth_c3 = _checkpoint_falso(lpth_m, "smaat", "smaat_3.pt", "terceiro")
+    llst_args3 = ["-b", "smaat", "--candidato", str(lpth_c3), "--modelos-dir", str(lpth_m)]
+    ldct_resultados = _resultados({"smaat_candidato": (0.486, 0.7), "smaat": (0.495, 0.7),
+                                   "smaat_referencia": (0.5, 0.7),
+                                   "persistencia": (0.3, 0.5)})
+    ldct_desempenho = {"smaat_candidato": _sha(lpth_c3), "smaat": _sha(lpth_c),
+                       "smaat_referencia": _sha(lpth_a)}
+
+    lpth_aval = _comparacao(tmp_path, ldct_resultados, ldct_desempenho)
+    assert 1 == np_.main(llst_args3 + ["--avaliacao", str(lpth_aval)])
+    ldct = json.loads((lpth_m / "smaat" / np_.CS_ARQUIVO_REGISTRO).read_text().splitlines()[-1])
+    assert any("abaixo da referência" in ls for ls in ldct["motivos"])
+
+    # avaliação sem a referência reavaliada: recusa
+    del ldct_resultados["smaat_referencia"]
+    del ldct_desempenho["smaat_referencia"]
+    lpth_aval = _comparacao(tmp_path, ldct_resultados, ldct_desempenho)
+    assert 1 == np_.main(llst_args3 + ["--avaliacao", str(lpth_aval)])
+    ldct = json.loads((lpth_m / "smaat" / np_.CS_ARQUIVO_REGISTRO).read_text().splitlines()[-1])
+    assert any("referencia.pt" in ls for ls in ldct["motivos"])
+
+    # candidato que supera a referência em tudo: promovido e vira a referência
+    lpth_aval = _comparacao(tmp_path, _resultados({"smaat_candidato": (0.6, 0.8),
+                                                   "smaat": (0.495, 0.7),
+                                                   "smaat_referencia": (0.5, 0.7),
+                                                   "persistencia": (0.3, 0.5)}),
+                            {"smaat_candidato": _sha(lpth_c3), "smaat": _sha(lpth_c),
+                             "smaat_referencia": _sha(lpth_a)})
+    assert 0 == np_.main(llst_args3 + ["--avaliacao", str(lpth_aval)])
+    assert "smaat_3.pt" == _referencia(lpth_m, "smaat")
+
+
+def test_reverte_nao_mexe_na_referencia(tmp_path):
+    lpth_m = tmp_path / "m"
+    lpth_1 = _checkpoint_falso(lpth_m, "smaat", "smaat_1.pt", "um")
+    lpth_2 = _checkpoint_falso(lpth_m, "smaat", "smaat_2.pt", "dois")
+    um.aponta_link(lpth_2, um.CS_CHECKPOINT_ATUAL)
+    um.aponta_link(lpth_1, um.CS_CHECKPOINT_ANTERIOR)
+    um.aponta_link(lpth_2, um.CS_CHECKPOINT_REFERENCIA)
+
+    assert 0 == np_.main(["-b", "smaat", "--reverte", "--modelos-dir", str(lpth_m)])
+    assert "smaat_1.pt" == um.caminho_checkpoint_atual(str(lpth_m), "smaat").resolve().name
+    assert "smaat_2.pt" == _referencia(lpth_m, "smaat")
 
 # < the end >----------------------------------------------------------------------------

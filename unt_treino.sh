@@ -12,13 +12,14 @@
 #   1. manifesto de janelas de todos os pares do catálogo (untJanelas.py);
 #   2. untTrain.py de cada backend de UNT_TREINO_BACKENDS -> candidatos
 #      (o atual.pt não muda);
-#   3. untEval.py no conjunto de teste: candidatos ao lado dos atuais e da
+#   3. untEval.py no conjunto de teste: candidatos ao lado dos atuais, das
+#      referencia.pt que não são o próprio atual (<backend>_referencia) e da
 #      persistência;
 #   4. untPromove.py de cada candidato (portão [promocao] do config.ini), com
 #      [warn] quando o critério falha em algum par radar/alcance (alertas_por_par
 #      do promocoes.jsonl), mesmo com o candidato promovido pelo agregado;
 #   5. rsync de UNT_MODELOS_DIR para UNT_DESTINO_MODELOS (máquina operacional),
-#      checkpoints antes dos links atual.pt/anterior.pt.
+#      checkpoints antes dos links atual.pt/anterior.pt/referencia.pt.
 #
 # ciclo interrompido (queda, timeout): o estado fica em UNT_TREINO_CICLO
 # (manifesto do ciclo e candidatos já prontos) e o próximo unt_treino.sh o
@@ -33,6 +34,7 @@
 # códigos de saída: 0 = ciclo concluído (com ou sem promoção); 1 = falha
 # (catálogo, manifesto, nenhum backend treinado, avaliação ou rsync).
 #
+# 2026.nov  mlabru  referencia.pt reavaliada no teste de cada ciclo (portão do untPromove.py)
 # 2026.nov  mlabru  alvo direto do cron (saiu o "unt_cron.sh treino")
 # 2026.out  mlabru  "main; exit" na mesma linha (edição do script durante o ciclo).
 # 2026.out  mlabru  [warn] dos alertas por par radar/alcance do untPromove.py
@@ -186,7 +188,30 @@ treina_backend()
 # < avaliação e promoção >-------------------------------------------------------------
 
 # -------------------------------------------------------------------------------------
-# untEval.py no teste: atuais + candidatos (<backend>_candidato) + persistência.
+# caminho real da referencia.pt de um backend, quando ela existe e não é o próprio
+# atual.pt (senão, nada): o untPromove.py a exige reavaliada no teste do ciclo.
+#
+# uso: referencia_a_avaliar <backend>
+#
+referencia_a_avaliar()
+{
+    local ls_dir="${UNT_MODELOS_DIR}/$1"
+    local ls_referencia ls_atual
+
+    [ -e "${ls_dir}/referencia.pt" ] || return 0
+
+    ls_referencia=$(readlink -f "${ls_dir}/referencia.pt")
+    ls_atual=$(readlink -f "${ls_dir}/atual.pt" 2> /dev/null || true)
+
+    if [ "${ls_referencia}" != "${ls_atual}" ]; then
+        echo "${ls_referencia}"
+    fi
+
+} # referencia_a_avaliar
+
+# -------------------------------------------------------------------------------------
+# untEval.py no teste: atuais + candidatos (<backend>_candidato) + referências que não
+# são o atual (<backend>_referencia) + persistência.
 # Escreve o caminho do comparacao.json; retorna 1 se a avaliação falhar.
 #
 # uso: avalia_candidatos <manifesto> <backend>...
@@ -200,9 +225,14 @@ avalia_candidatos()
     ls_saida="${UNT_AVALIACAO_DIR}/$(date -u '+%Y%m%d%H%M%S')"
 
     local larr_checkpoints=()
-    local ls_backend
+    local ls_backend ls_referencia
     for ls_backend in "$@"; do
         larr_checkpoints+=(--checkpoint "${ls_backend}_candidato=$(candidato_pronto "${ls_backend}")")
+
+        ls_referencia=$(referencia_a_avaliar "${ls_backend}")
+        if [ -n "${ls_referencia}" ]; then
+            larr_checkpoints+=(--checkpoint "${ls_backend}_referencia=${ls_referencia}")
+        fi
     done
 
     log "[info]: avaliando $* no conjunto de teste..."
@@ -303,7 +333,7 @@ promove_candidatos()
 
 # -------------------------------------------------------------------------------------
 # rsync dos modelos para a máquina operacional, em duas passadas: primeiro os
-# checkpoints/.json/promocoes.jsonl, depois os links atual.pt/anterior.pt --
+# checkpoints/.json/promocoes.jsonl, depois os links atual.pt/anterior.pt/referencia.pt --
 # um link nunca chega antes do arquivo para o qual aponta. Arquivos de
 # retomada e temporários (.*) não vão. Sem UNT_DESTINO_MODELOS, não faz nada.
 #
@@ -333,7 +363,7 @@ distribui_modelos()
     log "[info]: distribuindo ${UNT_MODELOS_DIR} -> ${UNT_DESTINO_MODELOS}..."
 
     if ! rsync -a "${larr_cria_destino[@]}" "${larr_exclusoes[@]}" \
-            --exclude='atual.pt' --exclude='anterior.pt' \
+            --exclude='atual.pt' --exclude='anterior.pt' --exclude='referencia.pt' \
             "${UNT_MODELOS_DIR}/" "${UNT_DESTINO_MODELOS}/" 2>> "${UNT_LOG_ERR}"; then
         log "[error]: rsync dos checkpoints falhou (ver ${UNT_LOG_ERR})."
         return 1
@@ -341,7 +371,7 @@ distribui_modelos()
 
     if ! rsync -a "${larr_exclusoes[@]}" \
             "${UNT_MODELOS_DIR}/" "${UNT_DESTINO_MODELOS}/" 2>> "${UNT_LOG_ERR}"; then
-        log "[error]: rsync dos links atual.pt/anterior.pt falhou (ver ${UNT_LOG_ERR})."
+        log "[error]: rsync dos links atual.pt/anterior.pt/referencia.pt falhou (ver ${UNT_LOG_ERR})."
         return 1
     fi
 

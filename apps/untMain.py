@@ -23,7 +23,12 @@ fluxo de main():
      num processo próprio (multiprocessing): cada um grava
      <saida>/<backend>/<prefix>_NN.png e <prefix>.npy;
   5. com --verify, compara a previsão com o target observado e grava
-     <saida>/verify.json (+ FSS).
+     <saida>/verify.json (+ FSS). O target só alcança o passo +1 desta previsão;
+     com --historico-previsoes, as previsões das passadas anteriores guardadas
+     no histórico (ver unt_historico) são verificadas contra o mesmo target, um
+     lead por previsão guardada (+2, +3, ... até o horizonte), em "por_lead";
+  6. com --historico-previsoes, guarda a previsão desta passada no histórico e
+     apaga as que venceram.
 
 os filhos herdam UNT_MODELOS_DIR (--modelos-dir), UNT_DEVICE (--device) e
 UNT_THREADS (CPUs / backends, só em cpu). O processo pai nunca inicializa a
@@ -35,7 +40,12 @@ $ python untMain.py --radar CGU --alcance 400 [--catalog catalog.db]
                     [--cappi-dir ./data/cappi] [--modelos-dir ./data/modelos]
                     [--device auto] [--saida ./teste] [-p nowcast]
                     [--preset nwc400v2] [--quality-max 0] [--target EPOCH]
-                    [--verify]
+                    [--verify] [--historico-previsoes DIR]
+
+2026.nov  mlabru  verificação tardia de todos os leads (--historico-previsoes,
+                  unt_historico, portado do oflMain): verify.json ganha
+                  "por_lead" (o topo continua sendo o lead do target, +1);
+                  referencia.json ganha "preset".
 
 2026.out  mlabru  backends_treinados descarta o checkpoint cujo escopo (pares
                   radar/alcance do manifesto de treino) não cobre o par da
@@ -113,6 +123,7 @@ import numpy as np
 # model
 import work.unt_backend_comum as obc
 import work.unt_catalog as oc
+import work.unt_historico as uh
 import work.unt_inferencia as ui
 import work.unt_modelos as um
 import work.unt_verify as ov
@@ -352,6 +363,10 @@ def arg_parse() -> argparse.Namespace:
     lparser.add_argument("--verify", action="store_true",
                          help="verifica o nowcast contra o volume observado (target) "
                               "e grava verify.json")
+    lparser.add_argument("--historico-previsoes", type=str, default=None,
+                         help="diretório do histórico de previsões do par: com --verify, "
+                              "as guardadas são verificadas contra o target (leads +2 em "
+                              "diante); a desta passada é guardada lá")
 
     return lparser.parse_args()
 
@@ -542,7 +557,7 @@ def registra_resultados(flst_resultados: list) -> list:
 
 # -------------------------------------------------------------------------------------
 def grava_referencia(fargs: argparse.Namespace, fdct_sequencia: dict,
-                     fi_passo_minutos: int, flst_tarefas: list) -> None:
+                     fi_passo_minutos: int, flst_tarefas: list) -> dict:
     """
     passo 4 (antes dos backends): grava <saida>/referencia.json, com o que o
     untMakGIF precisa para carimbar o GIF montado: horário de referência
@@ -553,6 +568,8 @@ def grava_referencia(fargs: argparse.Namespace, fdct_sequencia: dict,
     :param fdct_sequencia: a sequência
     :param fi_passo_minutos: passo da previsão
     :param flst_tarefas: lista de TarefaBackend
+
+    :returns: o referencia.json (também guardado no histórico de previsões)
     """
     llst_backends = [lt_tarefa.nome_backend for lt_tarefa in flst_tarefas]
 
@@ -562,6 +579,7 @@ def grava_referencia(fargs: argparse.Namespace, fdct_sequencia: dict,
                        "target": fdct_sequencia["target"],
                        "timestep_min": fi_passo_minutos,
                        "num_passos": CI_NUM_PASSOS_PREVISAO,
+                       "preset": fdct_sequencia.get("preset"),
                        "backends": llst_backends}
 
     lpth_json = pathlib.Path(fargs.saida) / CS_ARQUIVO_REFERENCIA
@@ -572,6 +590,8 @@ def grava_referencia(fargs: argparse.Namespace, fdct_sequencia: dict,
 
     except OSError as le_erro:
         M_LOG.warning(f"[!] não gravou {lpth_json}: {le_erro}")
+
+    return ldct_referencia
 
 # < verificação (--verify) >-------------------------------------------------------------
 
@@ -626,8 +646,18 @@ def verifica_contra_target(fargs: argparse.Namespace, fdct_sequencia: dict,
     li_passo = ov.calcula_passo_do_target(fdct_sequencia["input_4"], fdct_sequencia["target"],
                                           fi_passo_minutos)
 
+    lnp_observado_dbz = oc.carrega_cappi(lpth_observado)
+
     ldct_resultado = ov.verifica_previsoes(ldct_previsoes, fnp_ultima_entrada_dbz,
-                                           oc.carrega_cappi(lpth_observado), li_passo)
+                                           lnp_observado_dbz, li_passo)
+
+    # verificação tardia: o topo continua sendo o lead do target (contrato do
+    # tst_report.sh); "por_lead" junta os leads das previsões guardadas
+    if fargs.historico_previsoes is not None:
+        ldct_por_lead = verifica_historico(fargs, fdct_sequencia, lnp_observado_dbz)
+        ldct_por_lead[str(li_passo)] = dict(ldct_resultado)
+        ldct_resultado["por_lead"] = {ls: ldct_por_lead[ls] for ls in sorted(ldct_por_lead,
+                                                                             key=int)}
 
     # dados da execução, para identificar a linha no histórico (.jsonl)
     ldct_resultado.update({"radar": fargs.radar,
@@ -639,10 +669,153 @@ def verifica_contra_target(fargs: argparse.Namespace, fdct_sequencia: dict,
 
     ov.grava_json(ldct_resultado, pathlib.Path(fargs.saida) / "verify.json")
 
-    for ls_linha in ov.formata_resumo(ldct_resultado):
-        M_LOG.info(f"[=] {ls_linha}")
+    for ldct_lead in ldct_resultado.get("por_lead", {"": ldct_resultado}).values():
+        for ls_linha in ov.formata_resumo(ldct_lead):
+            M_LOG.info(f"[=] {ls_linha}")
 
     return True
+
+# < verificação tardia e histórico (--historico-previsoes) >----------------------------
+
+def calcula_lead(fdct_referencia: dict, fi_observado: int) -> typing.Optional[int]:
+    """
+    qual passo de uma previsão guardada cai no horário do volume observado. O
+    horário tem de bater com o de um passo (± uh.CI_TOLERANCIA_PASSO_SEGUNDOS) e caber
+    no horizonte da previsão.
+
+    :param fdct_referencia: referencia.json da previsão guardada
+    :param fi_observado: epoch UTC do volume observado (o target)
+
+    :returns: o passo (1..num_passos), ou None se não há passo comparável
+    """
+    li_referencia = int(fdct_referencia["referencia"])
+    li_passo_minutos = int(fdct_referencia["timestep_min"])
+
+    if fi_observado <= li_referencia:
+        return None
+
+    li_passo = ov.calcula_passo_do_target(li_referencia, fi_observado, li_passo_minutos)
+
+    li_diferenca = abs(fi_observado - (li_referencia + li_passo * li_passo_minutos * 60))
+
+    if li_diferenca > uh.CI_TOLERANCIA_PASSO_SEGUNDOS:
+        M_LOG.info(f"[=] verificação: volume {fi_observado} não coincide com nenhum passo "
+                   f"da previsão {li_referencia} (diferença de {li_diferenca} s).")
+        return None
+
+    if li_passo > int(fdct_referencia["num_passos"]):
+        return None
+
+    return li_passo
+
+# -------------------------------------------------------------------------------------
+def _verifica_previsao_guardada(fargs: argparse.Namespace, ft_entrada: uh.PrevisaoGuardada,
+                                fi_lead: int, fs_preset_serie: typing.Optional[str],
+                                fnp_observado_dbz: np.ndarray) -> typing.Optional[dict]:
+    """
+    verifica uma previsão do histórico no lead fi_lead contra o observado. A
+    persistência é o CAPPI do horário de referência daquela previsão (o volume em que
+    ela se baseou).
+
+    :returns: {"lead", "referencia", "backends", "persistencia"}, ou None (já logado) se
+              o CAPPI da referência não existe mais
+    """
+    ls_preset = ft_entrada.dados_referencia.get("preset") or fs_preset_serie
+
+    lpth_persistencia = oc.monta_caminho_cappi(fargs.cappi_dir, fargs.radar, fargs.alcance,
+                                               ft_entrada.referencia, ls_preset)
+    if not lpth_persistencia.exists():
+        M_LOG.warning(f"[!] verificação: CAPPI da referência {ft_entrada.referencia} "
+                      f"ausente ({lpth_persistencia.name}); lead +{fi_lead} não verificado.")
+        return None
+
+    ldct_resultado = ov.verifica_previsoes(uh.carrega_previsoes(ft_entrada),
+                                           oc.carrega_cappi(lpth_persistencia),
+                                           fnp_observado_dbz, fi_lead)
+
+    ldct_resultado["referencia"] = ft_entrada.referencia
+
+    return ldct_resultado
+
+# -------------------------------------------------------------------------------------
+def verifica_historico(fargs: argparse.Namespace, fdct_sequencia: dict,
+                       fnp_observado_dbz: np.ndarray) -> dict:
+    """
+    passo 5, tardio: as previsões das passadas anteriores guardadas no histórico contra
+    o target desta sequência -- a de 1 passada atrás no lead +2, a de 2 passadas atrás
+    no lead +3, e assim por diante. A previsão desta passada (mesma referência) ainda
+    não está no histórico e é verificada à parte, no lead do target. Falha aqui nunca
+    derruba o nowcast.
+
+    :returns: lead (texto) -> resultado (vazio se nada alcança o target)
+    """
+    li_observado = fdct_sequencia["target"]
+
+    ldct_por_lead = {}
+
+    try:
+        llst_entradas = uh.lista_previsoes(pathlib.Path(fargs.historico_previsoes))
+
+    except OSError as le_erro:
+        M_LOG.warning(f"[!] histórico {fargs.historico_previsoes}: {le_erro}")
+        return {}
+
+    for lt_entrada in llst_entradas:
+        if lt_entrada.referencia == fdct_sequencia["input_4"]:
+            continue
+
+        li_lead = calcula_lead(lt_entrada.dados_referencia, li_observado)
+
+        if li_lead is None:
+            continue
+
+        try:
+            ldct_resultado = _verifica_previsao_guardada(fargs, lt_entrada, li_lead,
+                                                         fdct_sequencia.get("preset"),
+                                                         fnp_observado_dbz)
+        except (OSError, ValueError) as le_erro:
+            M_LOG.warning(f"[!] histórico: previsão {lt_entrada.referencia} ilegível: "
+                          f"{le_erro}")
+            continue
+
+        # duas previsões no mesmo lead (espaçamento irregular): fica a mais nova
+        if ldct_resultado is not None:
+            ldct_por_lead[str(li_lead)] = ldct_resultado
+
+    if not ldct_por_lead:
+        M_LOG.info(f"[=] verificação tardia: nenhuma previsão guardada alcança "
+                   f"{li_observado}.")
+
+    return ldct_por_lead
+
+# -------------------------------------------------------------------------------------
+def guarda_no_historico(fargs: argparse.Namespace, fdct_referencia: dict,
+                        fi_observado_mais_novo: int, flst_backends_ok: list) -> None:
+    """
+    passo 6 (--historico-previsoes): guarda a previsão desta passada para as
+    verificações tardias das próximas e apaga do histórico as que já passaram do
+    horizonte. Falha aqui nunca derruba o nowcast.
+
+    :param fargs: argumentos da linha de comando
+    :param fdct_referencia: o referencia.json desta passada
+    :param fi_observado_mais_novo: epoch UTC do volume observado mais novo (o target)
+    :param flst_backends_ok: backends que concluíram
+    """
+    lpth_historico = pathlib.Path(fargs.historico_previsoes)
+
+    ldct_previsoes = _carrega_previsoes_gravadas(fargs.saida, fargs.prefix, flst_backends_ok)
+
+    try:
+        uh.guarda_previsao(lpth_historico, fdct_referencia, ldct_previsoes)
+
+        li_removidas = uh.remove_previsoes_vencidas(lpth_historico, fi_observado_mais_novo,
+                                                    uh.CI_TOLERANCIA_PASSO_SEGUNDOS)
+    except OSError as le_erro:
+        M_LOG.warning(f"[!] histórico {lpth_historico}: {le_erro}")
+        return
+
+    if li_removidas:
+        M_LOG.info(f"[=] histórico: {li_removidas} previsão(ões) vencida(s) apagada(s).")
 
 # < main >-------------------------------------------------------------------------------
 
@@ -695,7 +868,7 @@ def main() -> int:
 
     llst_tarefas = monta_tarefas(largs, lnp_pilha_dbz, lt_radar, li_passo_minutos,
                                  llst_backends)
-    grava_referencia(largs, ldct_sequencia, li_passo_minutos, llst_tarefas)
+    ldct_referencia = grava_referencia(largs, ldct_sequencia, li_passo_minutos, llst_tarefas)
 
     llst_resultados = executa_backends_em_paralelo(llst_tarefas)
     llst_backends_ok = registra_resultados(llst_resultados)
@@ -704,6 +877,12 @@ def main() -> int:
     if largs.verify:
         verifica_contra_target(largs, ldct_sequencia, lnp_pilha_dbz[-1], li_passo_minutos,
                                llst_backends_ok)
+
+    # 6. histórico (depois da verificação: esta previsão só será verificada pelas
+    #    próximas passadas)
+    if largs.historico_previsoes is not None:
+        guarda_no_historico(largs, ldct_referencia, ldct_sequencia["target"],
+                            llst_backends_ok)
 
     M_LOG.info("[✓] processamento concluído.\n")
 

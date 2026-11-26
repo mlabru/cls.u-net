@@ -8,6 +8,7 @@ testes unitários de untMain (arg_parse, main() lendo sequência do catálogo
 SQLite, e o contrato de contenção de exceções de executa_backend -- nunca
 propaga, sempre retorna (nome, sucesso, erro))
 
+2026.nov  mlabru  verificação tardia (--historico-previsoes, por_lead)
 2026.out  mlabru  portado de 25.oflow; nomes dos backends trocados (pytorch, rainnet, smaat).
 
 2026.out  mlabru  backends injetados via MLST_BACKENDS_DISPONIVEIS e
@@ -376,6 +377,80 @@ def test_main_layout_nwc_passo_raio_e_verify(tmp_path, monkeypatch):
     assert 10 == ldct_r["timestep_min"]
     assert ["rainnet"] == ldct_r["backends"]
     assert ("STI", 400) == (ldct_r["radar"], ldct_r["alcance"])
+
+# -------------------------------------------------------------------------------------
+def test_main_historico_verifica_leads_tardios(tmp_path, monkeypatch):
+    """
+    três passadas seguidas (sequências deslocadas de 10 min) com --historico-previsoes:
+    a 3ª verifica o target no lead +1 (dela), +2 (da 2ª) e +3 (da 1ª).
+    """
+    import json
+
+    li_t0, li_dt = 1_781_000_000, 600
+    lpth_db, _ = _make_catalog_nwc(tmp_path, fi_t0=li_t0, fi_dt=li_dt)
+    ltimestamps = tuple(li_t0 + li * li_dt for li in range(7))
+
+    lconn = sqlite3.connect(lpth_db)
+    for li in (1, 2):
+        lconn.execute("""INSERT INTO sequences (radar, alcance, input_1, input_2, input_3,
+                                                input_4, target, quality, preset)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'nwc400v2')""",
+                      ("STI", 400, *ltimestamps[li:li + 5]))
+    lconn.commit()
+    lconn.close()
+
+    lpth_cappi = _make_cappi_nwc(tmp_path, "nwc400v2", "STI", 400, ltimestamps)
+    lpth_hist = tmp_path / "hist"
+
+    def _apply(f_refl, ft_radar, **k):
+        lnp_last = np.nan_to_num(f_refl[-1], nan=-32.0)
+        return obc.ResultadoNowcast(np.stack([lnp_last] * k["fi_num_passos"]), None, {})
+
+    lmod_fake = type(sys)("unt_rainnet_fake_hist")
+    lmod_fake.gera_nowcast = _apply
+    _injeta_backend(monkeypatch, "rainnet", lmod_fake)
+    monkeypatch.setattr(no, "MLST_BACKENDS_DISPONIVEIS", ["rainnet"])
+    monkeypatch.setattr(no.mp, "Pool", _PoolSerial)
+    monkeypatch.setattr(no, "backends_treinados",
+                        lambda fs_dir, *largs: list(no.MLST_BACKENDS_DISPONIVEIS))
+
+    for li in range(3):
+        lpth_saida = tmp_path / f"saida{li}"
+        monkeypatch.setattr(sys, "argv",
+                            ["untMain.py", "-r", "STI", "-a", "400",
+                             "--catalog", str(lpth_db), "--cappi-dir", str(lpth_cappi),
+                             "-s", str(lpth_saida), "--target", str(ltimestamps[li + 4]),
+                             "--verify", "--historico-previsoes", str(lpth_hist)])
+        assert 0 == no.main()
+
+    ldct_v = json.loads((lpth_saida / "verify.json").read_text())
+
+    # topo = lead do target (contrato do tst_report.sh); por_lead = +1, +2, +3
+    assert 1 == ldct_v["lead"]
+    assert ["1", "2", "3"] == list(ldct_v["por_lead"])
+    # referência de cada previsão guardada = o input_4 da passada que a fez
+    assert ltimestamps[3] == ldct_v["por_lead"]["3"]["referencia"]
+    assert ltimestamps[4] == ldct_v["por_lead"]["2"]["referencia"]
+    assert 3 == ldct_v["por_lead"]["3"]["lead"]
+    assert 1.0 == ldct_v["por_lead"]["3"]["backends"]["rainnet"]["limiares"]["36"]["csi"]
+
+    # as três previsões ficaram no histórico (nenhuma venceu: horizonte de 6 passos)
+    import work.unt_historico as uh
+    assert [ltimestamps[li + 3] for li in range(3)] == [
+        lt.referencia for lt in uh.lista_previsoes(lpth_hist)]
+    assert "nwc400v2" == uh.lista_previsoes(lpth_hist)[0].dados_referencia["preset"]
+
+
+def test_calcula_lead_tolerancia_e_horizonte():
+    ldct_ref = {"referencia": 1000, "timestep_min": 10, "num_passos": 6}
+
+    assert 1 == no.calcula_lead(ldct_ref, 1000 + 600)
+    # deriva da cadência dentro da tolerância
+    assert 3 == no.calcula_lead(ldct_ref, 1000 + 1800 + 22)
+    # antes da referência ou além do horizonte: nenhum (a tolerância é meio passo,
+    # então todo horário entre dois passos cai num deles)
+    assert no.calcula_lead(ldct_ref, 1000) is None
+    assert no.calcula_lead(ldct_ref, 1000 + 7 * 600) is None
 
 # -------------------------------------------------------------------------------------
 def test_main_prefix_nomeia_frames_e_previsao(tmp_path, monkeypatch):

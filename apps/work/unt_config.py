@@ -21,6 +21,7 @@ seções:
 sem config.ini (ou sem uma seção/opção), valem os defaults abaixo -- os testes e o
 --help funcionam sem arquivo. Precedência: CLI > config.ini > default.
 
+2026.nov  mlabru  [smaat] regressao (linear = artigo, log = como o rainnet)
 2026.out  mlabru  [treino] passos_colapso, tentativas_colapso
 2026.out  mlabru  [treino] media_metrica, limites_peso_dbz, peso_dbz (perda de regressão
                   ponderada pela intensidade do alvo); lista_reais vazia = []
@@ -141,6 +142,9 @@ MDCT_DEFAULTS = {
         "reduction_ratio": "16",
         # recursivo (t+1, como o rainnet) ou direto (6 saídas)
         "modo": "recursivo",
+        # linear: R / escala_mm_h com MSE (artigo); log: log(R + 0.01) com log-cosh,
+        # como o rainnet
+        "regressao": "linear",
     },
     "promocao": {
         # passos (1 = +10 min) em que o candidato é julgado

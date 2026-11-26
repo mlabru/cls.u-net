@@ -32,7 +32,9 @@ fluxo de main():
      compara cada passo com o alvo observado (unt_verify.verifica_lead); a
      persistência repete a última entrada;
   4. grava <saida>/comparacao.json (agregados em "resultados", por par em
-     "resultados_por_par", desempenho e parâmetros), <saida>/comparacao.csv (uma
+     "resultados_por_par", desempenho e parâmetros; com candidatos de um mesmo grupo de
+     untTrain --sementes, a variação entre sementes em "sementes": média, desvio,
+     mínimo e máximo de CSI/FSS por passo e da pontuação), <saida>/comparacao.csv (uma
      linha por backend x passo) e <saida>/comparacao_por_par.csv (uma linha por
      par x backend x passo), e loga um resumo (e, com mais de um par, um por par).
 
@@ -44,6 +46,7 @@ $ python untEval.py --janelas data/janelas/janelas.csv [--split teste]
                     [--saida data/avaliacao/<AAAAMMDDhhmmss>] [--max-janelas N]
                     [--checkpoint ROTULO=CAMINHO ...] [--config config.ini]
 
+2026.nov  mlabru  "sementes": variação entre os candidatos de um grupo de --sementes
 2026.out  mlabru  bootstrap por bloco (somas_por_bloco, bootstrap); --config
 2026.out  mlabru  FSS agregado pelas somas dos termos (unt_avaliacao)
 2026.out  mlabru  métricas por par radar/alcance (resultados_por_par, janelas_por_par,
@@ -480,6 +483,111 @@ def loga_bootstrap(fdct_bootstrap: dict, fs_config: typing.Optional[str]) -> Non
             M_LOG.info(f"[=] {ls_rotulo:<18} {ls_passo:>5}  {_fmt_ic(ldct_csi):<31}"
                        f"{_fmt_ic(ldct_fss)}")
 
+# < variação entre sementes >----------------------------------------------------------
+
+def _estatisticas(flst_valores: list) -> typing.Optional[dict]:
+    """
+    n, média, desvio (amostral), mínimo e máximo (None sem valores).
+    """
+    if not flst_valores:
+        return None
+
+    lnp = np.asarray(flst_valores, dtype=np.float64)
+
+    return {"n": int(lnp.size),
+            "media": float(lnp.mean()),
+            "desvio": float(lnp.std(ddof=1)) if lnp.size > 1 else 0.0,
+            "min": float(lnp.min()),
+            "max": float(lnp.max())}
+
+# -------------------------------------------------------------------------------------
+def grupos_de_sementes(fdct_modelos: dict) -> dict:
+    """
+    rótulos avaliados que são candidatos de um mesmo grupo de untTrain --sementes
+    ("grupo_sementes" do checkpoint); só grupos com ao menos 2 rótulos.
+
+    :returns: grupo -> rótulos (ordenados)
+    """
+    ldct_grupos = {}
+
+    for ls_rotulo, lmodelo in fdct_modelos.items():
+        ls_grupo = lmodelo.checkpoint.get("grupo_sementes")
+
+        if ls_grupo:
+            ldct_grupos.setdefault(ls_grupo, []).append(ls_rotulo)
+
+    return {ls: sorted(llst) for ls, llst in sorted(ldct_grupos.items()) if len(llst) > 1}
+
+# -------------------------------------------------------------------------------------
+def resumo_sementes(fdct_resultados: dict, fdct_modelos: dict, fs_limiar: str,
+                    fs_escala: str) -> dict:
+    """
+    variação entre sementes: para cada grupo, CSI e FSS (limiar/escala do [promocao])
+    por passo e a pontuação da seleção de época (unt_avaliacao.pontuacao) resumidos em
+    média ± desvio. Comparar arquiteturas por um treino só confunde a arquitetura com a
+    sorte da semente.
+
+    :returns: grupo -> {"backend", "rotulos", "sementes", "passos", "pontuacao"}
+    """
+    ldct_resumo = {}
+
+    for ls_grupo, llst_rotulos in grupos_de_sementes(fdct_modelos).items():
+        llst_passos = sorted({ls for ls_rotulo in llst_rotulos
+                              for ls in fdct_resultados.get(ls_rotulo, {})}, key=int)
+        ldct_passos = {}
+
+        for ls_passo in llst_passos:
+            llst_csi = []
+            llst_fss = []
+
+            for ls_rotulo in llst_rotulos:
+                ldct_passo = fdct_resultados.get(ls_rotulo, {}).get(ls_passo, {})
+                llst_csi.append(ldct_passo.get("limiares", {}).get(fs_limiar, {}).get("csi"))
+                llst_fss.append(ldct_passo.get("fss", {}).get(fs_limiar, {}).get(fs_escala))
+
+            ldct_passos[ls_passo] = {
+                "csi": _estatisticas([lf for lf in llst_csi if lf is not None]),
+                "fss": _estatisticas([lf for lf in llst_fss if lf is not None])}
+
+        llst_pontuacoes = [ua.pontuacao(fdct_resultados.get(ls_rotulo, {}), fs_limiar, fs_escala)
+                           for ls_rotulo in llst_rotulos]
+
+        ldct_resumo[ls_grupo] = {
+            "backend": fdct_modelos[llst_rotulos[0]].backend,
+            "rotulos": llst_rotulos,
+            "sementes": [fdct_modelos[ls].hparams.get("semente") for ls in llst_rotulos],
+            "limiar_dbz": fs_limiar,
+            "escala_fss_km": fs_escala,
+            "passos": ldct_passos,
+            "pontuacao": _estatisticas([lf for lf in llst_pontuacoes if lf is not None])}
+
+    return ldct_resumo
+
+# -------------------------------------------------------------------------------------
+def _fmt_estatistica(fdct: typing.Optional[dict]) -> str:
+    """
+    "0.271±0.012" de um _estatisticas (ou "-").
+    """
+    if not fdct:
+        return "-"
+
+    return f"{fdct['media']:.3f}±{fdct['desvio']:.3f}"
+
+# -------------------------------------------------------------------------------------
+def loga_sementes(fdct_sementes: dict) -> None:
+    """
+    um bloco por grupo de sementes: pontuação e CSI/FSS por passo em média ± desvio.
+    """
+    for ls_grupo, ldct in fdct_sementes.items():
+        M_LOG.info(f"[=] sementes {ls_grupo} ({ldct['backend']}, sementes "
+                   f"{ldct['sementes']}): pontuação {_fmt_estatistica(ldct['pontuacao'])}")
+
+        for ls_passo, ldct_passo in ldct["passos"].items():
+            M_LOG.info(f"[=]   passo {ls_passo:>2}  CSI{ldct['limiar_dbz']} "
+                       f"{_fmt_estatistica(ldct_passo['csi']):<13}  "
+                       f"FSS{ldct['limiar_dbz']}@{ldct['escala_fss_km']}km "
+                       f"{_fmt_estatistica(ldct_passo['fss'])}")
+
 # < main >-------------------------------------------------------------------------------
 
 def main(flst_argv: typing.Optional[list]=None) -> int:
@@ -534,6 +642,11 @@ def main(flst_argv: typing.Optional[list]=None) -> int:
                             for ls_bloco in sorted(ldct_acumuladores_bloco)}
     ldct_bootstrap = bootstrap(ldct_somas_por_bloco, largs.config, li_bloco_s)
 
+    lconfig = uc.carrega(largs.config)
+    ldct_sementes = resumo_sementes(ldct_resultados, ldct_modelos,
+                                    uc.chave_numerica(lconfig.texto("promocao", "limiar_dbz")),
+                                    uc.chave_numerica(lconfig.texto("promocao", "escala_fss_km")))
+
     ldct_janelas_por_par = {}
     for ljanela in llst_janelas:
         ls_par = par_da_janela(ljanela)
@@ -557,6 +670,7 @@ def main(flst_argv: typing.Optional[list]=None) -> int:
                        "resultados_por_par": ldct_resultados_por_par,
                        "somas_por_bloco": ldct_somas_por_bloco,
                        "bootstrap": ldct_bootstrap,
+                       "sementes": ldct_sementes,
                        "criado_em": ls_carimbo}
 
     ov.grava_json(ldct_comparacao, lpth_saida / CS_ARQUIVO_JSON)
@@ -569,6 +683,7 @@ def main(flst_argv: typing.Optional[list]=None) -> int:
         loga_resumo_por_par(ldct_resultados_por_par, ldct_janelas_por_par)
 
     loga_bootstrap(ldct_bootstrap, largs.config)
+    loga_sementes(ldct_sementes)
 
     M_LOG.info(f"[✓] {len(llst_janelas)} janelas avaliadas; comparação em {lpth_saida}.")
 

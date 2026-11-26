@@ -10,6 +10,8 @@ persistência x 6 passos) e untMain com checkpoints reais (backends_treinados,
 verify.json com FSS); candidato sem promoção -> untEval --checkpoint ->
 untPromove (recusa, --forca, --reverte); escopo no untMain
 
+2026.nov  mlabru  untTrain --sementes (grupo, retomada, sem semente duplicada) e
+                  resumo "sementes" do untEval
 2026.out  mlabru  semente fixa também na inicialização da rede; nova semente se colapsa
 2026.out  mlabru  untEval com somas_por_bloco e bootstrap
 2026.out  mlabru  untEval por par radar/alcance (resultados_por_par, CSV por par)
@@ -155,6 +157,122 @@ def test_untTrain_recomeca_com_outra_semente_se_colapsa(tmp_path, monkeypatch,
     llst_sementes.clear()
     assert 1 == nt.main(llst_args + ["--config", str(tmp_path / "c.ini")])
     assert [7] == llst_sementes
+
+# -------------------------------------------------------------------------------------
+def test_untTrain_lista_sementes_valida():
+    def _args(*llst):
+        return nt.arg_parse(["-b", "pytorch", "--janelas", "x.csv", *llst])
+
+    assert nt.lista_sementes(_args()) is None
+    assert [42, 44, 45] == nt.lista_sementes(_args("--sementes", "42,44,45"))
+
+    for llst in (("--sementes", "42"), ("--sementes", "42,42"), ("--sementes", "4x,5"),
+                 ("--sementes", "1,2", "--semente", "3"), ("--sementes", "1,2", "--promove")):
+        with pytest.raises(ValueError):
+            nt.lista_sementes(_args(*llst))
+
+
+def test_untTrain_sementes_um_candidato_por_semente_e_retoma(tmp_path, ambiente_treinado):
+    lpth_m = tmp_path / "m"
+    llst_args = ["-b", "pytorch", "--janelas", str(ambiente_treinado["manifesto"]),
+                 "--cappi-dir", ambiente_treinado["cappi_dir"],
+                 "--modelos-dir", str(lpth_m), "--device", "cpu", "--epocas", "1",
+                 "--recorte", "32", "--largura-base", "4", "--workers", "0", "--batch", "4",
+                 "--threads", "2", "--sementes", "3,5"]
+
+    assert 0 == nt.main(llst_args)
+
+    llst_json = sorted((lpth_m / "pytorch").glob("pytorch_*.json"))
+    llst_resumos = [json.loads(lpth.read_text()) for lpth in llst_json]
+    assert [3, 5] == sorted(ld["semente_pedida"] for ld in llst_resumos)
+    assert [3, 5] == sorted(ld["hparams"]["semente"] for ld in llst_resumos)
+    assert 1 == len({ld["grupo_sementes"] for ld in llst_resumos})
+    assert llst_resumos[0]["grupo_sementes"].startswith("pytorch-")
+    # nada promovido e nenhuma retomada sobra
+    assert not um.caminho_checkpoint_atual(str(lpth_m), "pytorch").exists()
+    assert not list((lpth_m / "pytorch").glob("*.retomada.pt"))
+
+    # o mesmo comando com --retoma: grupo igual, sementes já gravadas puladas
+    assert 0 == nt.main(llst_args + ["--retoma"])
+    assert 2 == len(list((lpth_m / "pytorch").glob("pytorch_*.pt")))
+
+    # untEval com os dois candidatos: variação entre sementes em "sementes"
+    lpth_saida = tmp_path / "aval"
+    llst_pts = sorted((lpth_m / "pytorch").glob("pytorch_*.pt"))
+    assert 0 == ne.main(["--janelas", str(ambiente_treinado["manifesto"]), "--split", "treino",
+                         "--cappi-dir", ambiente_treinado["cappi_dir"],
+                         "--modelos-dir", str(lpth_m), "--backends", "",
+                         "--device", "cpu", "--saida", str(lpth_saida), "--max-janelas", "2",
+                         "--checkpoint", f"pytorch_s3={llst_pts[0]}",
+                         "--checkpoint", f"pytorch_s5={llst_pts[1]}"])
+
+    ldct = json.loads((lpth_saida / ne.CS_ARQUIVO_JSON).read_text())
+    assert [llst_resumos[0]["grupo_sementes"]] == list(ldct["sementes"])
+    ldct_grupo = ldct["sementes"][llst_resumos[0]["grupo_sementes"]]
+    assert "pytorch" == ldct_grupo["backend"]
+    assert ["pytorch_s3", "pytorch_s5"] == ldct_grupo["rotulos"]
+    assert [str(li) for li in range(1, 7)] == list(ldct_grupo["passos"])
+
+
+def test_untTrain_sementes_nao_duplica_semente_efetiva(tmp_path, monkeypatch,
+                                                      ambiente_treinado):
+    """
+    42 colapsa e recomeça em 43 -> 44 (a 43 também colapsa): a semente pedida 44 já foi
+    usada e é pulada; os reinícios pulam as sementes já usadas.
+    """
+    import work.unt_treino as ut
+    llst_sementes = []
+    lfn_treina = ut.treina
+
+    def treina_falso(frede, fds_t, fds_v, fdct_hparams, *fargs, **fkwargs):
+        llst_sementes.append(fdct_hparams["semente"])
+        if fdct_hparams["semente"] in (42, 43, 46):
+            raise ut.TreinoColapsou("saída constante")
+        return lfn_treina(frede, fds_t, fds_v, fdct_hparams, *fargs, **fkwargs)
+
+    monkeypatch.setattr(ut, "treina", treina_falso)
+
+    assert 0 == nt.main(["-b", "rainnet", "--janelas", str(ambiente_treinado["manifesto"]),
+                         "--cappi-dir", ambiente_treinado["cappi_dir"],
+                         "--modelos-dir", str(tmp_path / "m"), "--device", "cpu",
+                         "--epocas", "1", "--recorte", "32", "--largura-base", "4",
+                         "--workers", "0", "--batch", "4", "--threads", "2",
+                         "--sementes", "42,44,46"])
+
+    # 42 -> 43 -> 44 (grava 44); a pedida 44 é pulada (já usada); 46 -> 47 (grava 47)
+    assert [42, 43, 44, 46, 47] == llst_sementes
+
+    llst_resumos = [json.loads(lpth.read_text())
+                    for lpth in (tmp_path / "m/rainnet").glob("rainnet_*.json")]
+    assert {42: 44, 46: 47} == {ld["semente_pedida"]: ld["hparams"]["semente"]
+                                for ld in llst_resumos}
+
+
+def test_resumo_sementes_media_e_desvio():
+    import types
+
+    def _modelo(fs_grupo, fi_semente):
+        return types.SimpleNamespace(backend="rainnet", hparams={"semente": fi_semente},
+                                     checkpoint={"grupo_sementes": fs_grupo})
+
+    def _passo(ff_csi, ff_fss):
+        return {"limiares": {"30": {"csi": ff_csi}}, "fss": {"30": {"20": ff_fss}}}
+
+    ldct_resultados = {"a": {"3": _passo(0.2, 0.6)}, "b": {"3": _passo(0.4, 0.8)},
+                       "sozinho": {"3": _passo(0.9, 0.9)}, "rainnet": {"3": _passo(0.1, 0.1)}}
+    ldct_modelos = {"a": _modelo("g1", 1), "b": _modelo("g1", 2),
+                    "sozinho": _modelo("g2", 3), "rainnet": _modelo(None, 4)}
+
+    ldct = ne.resumo_sementes(ldct_resultados, ldct_modelos, "30", "20")
+
+    # o grupo de um rótulo só e o checkpoint sem grupo ficam de fora
+    assert ["g1"] == list(ldct)
+    ldct_csi = ldct["g1"]["passos"]["3"]["csi"]
+    assert 2 == ldct_csi["n"] and 0.2 == ldct_csi["min"] and 0.4 == ldct_csi["max"]
+    assert ldct_csi["media"] == pytest.approx(0.3)
+    assert ldct_csi["desvio"] == pytest.approx(0.1414, abs=1e-3)
+    assert [1, 2] == ldct["g1"]["sementes"]
+    assert ldct["g1"]["pontuacao"]["media"] == pytest.approx(0.5)
 
 # < untEval >----------------------------------------------------------------------------
 

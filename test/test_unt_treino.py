@@ -180,6 +180,36 @@ def test_distribui_sem_retomadas_e_com_links(tmp_path):
     assert not (lpth_ops / "smaat/.smaat_2.pt.tmp").exists()
 
 
+def test_referencia_a_avaliar_so_quando_nao_e_o_atual(tmp_path):
+    ldct_env = _ambiente(tmp_path)
+
+    lpth_dir = tmp_path / "untw/data/modelos/smaat"
+    lpth_dir.mkdir(parents=True)
+    (lpth_dir / "smaat_1.pt").write_text("um")
+    (lpth_dir / "smaat_2.pt").write_text("dois")
+    (lpth_dir / "atual.pt").symlink_to("smaat_2.pt")
+
+    def _referencia():
+        lproc = _bash(_sem_main("referencia_a_avaliar smaat"), ldct_env)
+        assert 0 == lproc.returncode, lproc.stderr
+        return lproc.stdout.strip()
+
+    # sem referencia.pt, ou ela é o próprio atual: nada a reavaliar
+    assert "" == _referencia()
+    (lpth_dir / "referencia.pt").symlink_to("smaat_2.pt")
+    assert "" == _referencia()
+
+    (lpth_dir / "referencia.pt").unlink()
+    (lpth_dir / "referencia.pt").symlink_to("smaat_1.pt")
+    assert str((lpth_dir / "smaat_1.pt").resolve()) == _referencia()
+
+    # o link vai na 2ª passada do rsync, com atual/anterior
+    ldct_env["UNT_DESTINO_MODELOS"] = str(tmp_path / "ops")
+    assert 0 == _bash(_sem_main("distribui_modelos"), ldct_env).returncode
+    assert (tmp_path / "ops/smaat/referencia.pt").is_symlink()
+    assert "um" == (tmp_path / "ops/smaat/referencia.pt").read_text()
+
+
 def test_destino_remoto_barrado_no_ambiente_de_teste(tmp_path):
     ldct_env = _ambiente(tmp_path, CLS_ENV="test", CLS_TST_ROOT=str(tmp_path),
                          UNT_CATALOG_DB=str(tmp_path / "c.db"),

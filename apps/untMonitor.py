@@ -13,15 +13,19 @@ aciona um alarme no log -- sinal para avaliar o rollback (untPromove --reverte).
 fluxo de main():
   1. lista os *_verify.jsonl de --entrada (diretório ou arquivo);
   2. por par, as linhas cujo target está na janela ([monitor] janela_h, até --agora);
-  3. agrega por backend e persistência (unt_avaliacao.AcumuladorLead: contingências
-     somadas antes das razões) e pontua (unt_avaliacao.pontuacao, limiar/escala do
-     [promocao]);
-  4. alarme: com ao menos [monitor] min_verificacoes verificações com evento observado,
+  3. agrega por lead, backend e persistência (unt_avaliacao.AcumuladorLead:
+     contingências somadas antes das razões) e pontua (unt_avaliacao.pontuacao,
+     limiar/escala do [promocao]);
+  4. alarme: em cada lead julgado (+1 e os [promocao] passos, +30/+60 min), com ao
+     menos [monitor] min_verificacoes verificações com evento observado NAQUELE lead,
      pontuação do backend < persistência - margem;
   5. grava <saida>/<R>_<A>_monitor.json (para o dashboard) e loga o resumo.
 
-as verificações em operação são de UM passo (o target da sequência, +10 min); o
-horizonte inteiro só é avaliado no untEval.
+leads: o target da sequência verifica só o +1 (+10 min). Com o histórico de previsões
+(untMain --historico-previsoes, ligado pelo unt_run.sh com UNT_VERIFY=true), cada
+linha traz em "por_lead" também os leads +2..+6 das previsões das passadas anteriores
+(verificação tardia). O topo do monitor.json continua sendo o lead +1; "por_lead" traz
+todos. Linhas antigas, sem "por_lead", contam só no lead delas.
 
 código de saída: 0 sem alarme; 2 com alarme em algum par; 1 sem nenhum histórico;
 3 config inválido.
@@ -29,6 +33,8 @@ código de saída: 0 sem alarme; 2 com alarme em algum par; 1 sem nenhum histór
 $ python untMonitor.py -i <UNT_OUT> [--saida DIR] [--config config.ini] [--agora EPOCH]
                        [--janela-h H]
 
+2026.nov  mlabru  agregação e alarme por lead ("por_lead" do verify, verificação tardia):
+                  julga o +1 e os [promocao] passos; alarme ganha o lead (4º campo)
 2026.out  mlabru  initial version (Linux/Python)
 """
 # < imports >----------------------------------------------------------------------------
@@ -78,6 +84,8 @@ class SCriterioMonitor(typing.NamedTuple):
     margem: float
     limiar_dbz: str
     escala_fss_km: str
+    # leads julgados no alarme, além do +1 ([promocao] passos)
+    passos: tuple = ()
 
 # < argumentos >-------------------------------------------------------------------------
 
@@ -118,7 +126,8 @@ def criterio_do_config(fconfig: uc.SConfig, ff_janela_h: typing.Optional[float])
         min_verificacoes=fconfig.inteiro("monitor", "min_verificacoes"),
         margem=fconfig.real("monitor", "margem"),
         limiar_dbz=uc.chave_numerica(fconfig.texto("promocao", "limiar_dbz")),
-        escala_fss_km=uc.chave_numerica(fconfig.texto("promocao", "escala_fss_km")))
+        escala_fss_km=uc.chave_numerica(fconfig.texto("promocao", "escala_fss_km")),
+        passos=tuple(int(lf) for lf in fconfig.lista_reais("promocao", "passos")))
 
 # -------------------------------------------------------------------------------------
 def lista_historicos(fs_entrada: str) -> list:
@@ -171,9 +180,34 @@ def _tem_evento_observado(fdct_linha: dict, fs_limiar: str) -> bool:
     return ldct.get("hits", 0) + ldct.get("misses", 0) > 0
 
 # -------------------------------------------------------------------------------------
+def verificacoes_por_lead(fdct_linha: dict) -> dict:
+    """
+    lead (texto) -> verificação de uma linha do verify.jsonl: o "por_lead" da
+    verificação tardia, ou só o topo (linha antiga, sem histórico de previsões).
+    """
+    if isinstance(fdct_linha.get("por_lead"), dict):
+        return fdct_linha["por_lead"]
+
+    return {str(fdct_linha.get("lead", 1)): fdct_linha}
+
+# -------------------------------------------------------------------------------------
+def separa_por_lead(flst_linhas: list) -> dict:
+    """
+    lead (texto) -> verificações daquele lead, de todas as linhas.
+    """
+    ldct_por_lead = {}
+
+    for ldct_linha in flst_linhas:
+        for ls_lead, ldct in verificacoes_por_lead(ldct_linha).items():
+            ldct_por_lead.setdefault(ls_lead, []).append(ldct)
+
+    return {ls: ldct_por_lead[ls] for ls in sorted(ldct_por_lead, key=int)}
+
+# -------------------------------------------------------------------------------------
 def agrega(flst_linhas: list, fcriterio: SCriterioMonitor) -> dict:
     """
-    passo 3: rótulo (backends e persistência) -> resumo agregado + pontuação.
+    passo 3: rótulo (backends e persistência) -> resumo agregado + pontuação, sobre
+    verificações de UM lead.
 
     :returns: {"verificacoes", "verificacoes_com_evento", "rotulos": {rótulo: {...}}}
     """
@@ -213,7 +247,8 @@ def agrega(flst_linhas: list, fcriterio: SCriterioMonitor) -> dict:
 # -------------------------------------------------------------------------------------
 def alarmes(fdct_agregado: dict, fcriterio: SCriterioMonitor) -> list:
     """
-    passo 4: backends abaixo da persistência - margem (só com eventos suficientes).
+    passo 4: backends abaixo da persistência - margem (só com eventos suficientes),
+    num lead.
 
     :returns: [(backend, pontuação, pontuação da persistência)]
     """
@@ -256,10 +291,19 @@ def loga_par(fs_par: str, fdct_estado: dict, fcriterio: SCriterioMonitor) -> Non
                    f"CSI {_fmt(ldct['csi'])}  FSS {_fmt(ldct['fss'])}  "
                    f"({ldct['verificacoes']} verif.)")
 
-    for ls_rotulo, lf_backend, lf_persistencia in fdct_estado["alarmes"]:
-        M_LOG.warning(f"[!] ALARME {fs_par}: {ls_rotulo} abaixo da persistência nas últimas "
-                      f"{fcriterio.janela_h:g} h ({lf_backend:.3f} < {lf_persistencia:.3f}); "
-                      f"avalie untPromove -b {ls_rotulo} --reverte.")
+    for ls_lead, ldct_lead in fdct_estado.get("por_lead", {}).items():
+        if "1" == ls_lead:
+            continue
+
+        ls_pontuacoes = "  ".join(f"{ls_rotulo} {_fmt(ldct['pontuacao'])}"
+                                  for ls_rotulo, ldct in ldct_lead["rotulos"].items())
+        M_LOG.info(f"[=]   +{ls_lead}: {ldct_lead['verificacoes']} verif. "
+                   f"({ldct_lead['verificacoes_com_evento']} com evento)  {ls_pontuacoes}")
+
+    for ls_rotulo, lf_backend, lf_persistencia, ls_lead in fdct_estado["alarmes"]:
+        M_LOG.warning(f"[!] ALARME {fs_par}: {ls_rotulo} abaixo da persistência no lead "
+                      f"+{ls_lead} nas últimas {fcriterio.janela_h:g} h ({lf_backend:.3f} < "
+                      f"{lf_persistencia:.3f}); avalie untPromove -b {ls_rotulo} --reverte.")
 
     if fdct_estado["verificacoes_com_evento"] < fcriterio.min_verificacoes:
         M_LOG.info(f"[=]   poucas verificações com evento para julgar "
@@ -276,8 +320,20 @@ def monitora_par(fpth_historico: pathlib.Path, fpth_saida: pathlib.Path, fi_agor
     ls_par = fpth_historico.name[:-len(CS_SUFIXO_VERIFY)]
     li_inicio = fi_agora - int(fcriterio.janela_h * 3600)
 
-    ldct_estado = agrega(le_linhas_na_janela(fpth_historico, li_inicio, fi_agora), fcriterio)
-    ldct_estado["alarmes"] = alarmes(ldct_estado, fcriterio)
+    llst_linhas = le_linhas_na_janela(fpth_historico, li_inicio, fi_agora)
+    ldct_por_lead = {ls_lead: agrega(llst, fcriterio)
+                     for ls_lead, llst in separa_por_lead(llst_linhas).items()}
+
+    # topo = lead +1 (o monitor.json de antes da verificação tardia); "por_lead" = todos
+    ldct_estado = dict(ldct_por_lead.get("1") or agrega([], fcriterio))
+    ldct_estado["verificacoes"] = len(llst_linhas)
+    ldct_estado["por_lead"] = ldct_por_lead
+
+    llst_julgados = [str(li) for li in sorted({1, *fcriterio.passos})]
+    ldct_estado["leads_julgados"] = [ls for ls in llst_julgados if ls in ldct_por_lead]
+    ldct_estado["alarmes"] = [(*lt_alarme, ls_lead)
+                              for ls_lead in ldct_estado["leads_julgados"]
+                              for lt_alarme in alarmes(ldct_por_lead[ls_lead], fcriterio)]
 
     ldct_estado.update({"par": ls_par, "inicio": li_inicio, "fim": fi_agora,
                         "janela_h": fcriterio.janela_h,

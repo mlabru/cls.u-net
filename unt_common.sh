@@ -21,6 +21,10 @@
 # inteira. Por isso todo caminho normal ("nada a fazer" incluído) termina
 # com "return 0".
 #
+# 2026.nov  mlabru  executa_nowcast: com UNT_VERIFY=true, histórico de previsões
+#                   do par (data/state/hist_<R>_<A>/, verificação tardia dos
+#                   leads +2..+6; ver apps/work/unt_historico.py).
+#
 # 2026.out  mlabru  executa_monitor: untMonitor.py sobre os verify.jsonl ao fim
 #                   da passada (UNT_VERIFY=true); alarme vira [warn] no log.
 #
@@ -349,6 +353,13 @@ acumula_verificacao()
 
 # -------------------------------------------------------------------------------------
 # roda o untMain.py para o par. Saída em data/temp/<prefixo>/<backend>/.
+#
+# com UNT_VERIFY=true, passa o histórico de previsões do par
+# (data/state/hist_<prefixo>/, ver apps/work/unt_historico.py): o untMain.py
+# verifica contra o target as previsões guardadas que o alcançam (leads
+# +2..+6, além do +1 da previsão desta passada), guarda a desta passada e
+# apaga as vencidas.
+#
 # retorna o código de saída do untMain.py (0 = ao menos um backend concluiu)
 #
 # uso: executa_nowcast <radar> <alcance> <prefixo>
@@ -366,7 +377,7 @@ executa_nowcast()
     # --verify só se UNT_VERIFY=true (array vazio = nenhum argumento extra)
     local larr_opcao_verify=()
     if [ "${UNT_VERIFY}" = true ]; then
-        larr_opcao_verify=(--verify)
+        larr_opcao_verify=(--verify --historico-previsoes "${UNT_STATE}/hist_${ls_prefixo}")
     fi
 
     local li_codigo_saida=0
