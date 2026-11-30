@@ -25,6 +25,7 @@ $ python untLatencia.py [--backends pytorch,rainnet,smaat] [--larguras 16,32,64]
                         [--timeout-s 300] [--ciclo-s 300] [--repeticoes 3]
                         [--device cpu] [--config config.ini] [--saida latencia.json]
 
+2026.nov  mlabru  --backends padrão: os ativos (sem o smaat, encerrado)
 2026.out  mlabru  initial version (Linux/Python)
 """
 # < imports >----------------------------------------------------------------------------
@@ -81,7 +82,7 @@ def arg_parse(flst_argv: typing.Optional[list]=None) -> argparse.Namespace:
         description="Mede a latência da inferência por backend, largura e grade, e "
                     "estima o ciclo do cron")
 
-    lparser.add_argument("--backends", type=str, default=",".join(um.CT_BACKENDS))
+    lparser.add_argument("--backends", type=str, default=",".join(um.CT_BACKENDS_ATIVOS))
     lparser.add_argument("--larguras", type=_lista_inteiros, default=[16, 32, 64],
                          help="largura_base a medir (ex.: 16,32,64)")
     lparser.add_argument("--grades", type=_lista_inteiros, default=[500, 600],

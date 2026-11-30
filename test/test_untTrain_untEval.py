@@ -10,6 +10,7 @@ persistência x 6 passos) e untMain com checkpoints reais (backends_treinados,
 verify.json com FSS); candidato sem promoção -> untEval --checkpoint ->
 untPromove (recusa, --forca, --reverte); escopo no untMain
 
+2026.nov  mlabru  untEval: backends ativos por padrão, nitidez, cache da extrapolação
 2026.nov  mlabru  untEval com a referência de extrapolação (com pySteps)
 2026.nov  mlabru  untTrain --sementes (grupo, retomada, sem semente duplicada) e
                   resumo "sementes" do untEval
@@ -278,12 +279,48 @@ def test_resumo_sementes_media_e_desvio():
 
 # < untEval >----------------------------------------------------------------------------
 
+def test_untEval_cache_da_extrapolacao(tmp_path, ambiente_treinado):
+    pytest.importorskip("pysteps")
+    lpth_cache = tmp_path / "cache"
+
+    def _avalia(fs_saida):
+        assert 0 == ne.main(["--janelas", str(ambiente_treinado["manifesto"]), "--split", "treino",
+                             "--cappi-dir", ambiente_treinado["cappi_dir"],
+                             "--modelos-dir", str(ambiente_treinado["modelos"]),
+                             "--backends", "rainnet", "--device", "cpu",
+                             "--saida", str(tmp_path / fs_saida), "--max-janelas", "3",
+                             "--cache-extrapolacao", str(lpth_cache)])
+        return json.loads((tmp_path / fs_saida / ne.CS_ARQUIVO_JSON).read_text())
+
+    ldct_1 = _avalia("a1")
+    ldct_2 = _avalia("a2")
+
+    ldct_d1 = ldct_1["desempenho_referencias"]["extrapolacao"]
+    ldct_d2 = ldct_2["desempenho_referencias"]["extrapolacao"]
+    assert (3, 0) == (ldct_d1["janelas_calculadas"], ldct_d1["janelas_do_cache"])
+    assert (0, 3) == (ldct_d2["janelas_calculadas"], ldct_d2["janelas_do_cache"])
+    assert ldct_d2["inferencia_ms_media"] is None
+
+    # do cache sai exatamente o mesmo resultado (métricas e nitidez)
+    assert ldct_1["resultados"]["extrapolacao"] == ldct_2["resultados"]["extrapolacao"]
+    assert ldct_1["nitidez"]["resultados"]["extrapolacao"] == \
+        ldct_2["nitidez"]["resultados"]["extrapolacao"]
+    assert ldct_1["bootstrap"] == ldct_2["bootstrap"]
+    assert list(ldct_2["resultados"])[:2] == ["persistencia", "extrapolacao"]
+
+# -------------------------------------------------------------------------------------
+def test_untEval_padrao_avalia_so_os_backends_ativos():
+    assert "pytorch,rainnet" == ne.arg_parse(["--janelas", "x.csv"]).backends
+
+# -------------------------------------------------------------------------------------
 def test_untEval_compara_tres_backends_e_persistencia(tmp_path, ambiente_treinado):
     lpth_saida = tmp_path / "aval"
     li_rc = ne.main(["--janelas", str(ambiente_treinado["manifesto"]), "--split", "treino",
                      "--cappi-dir", ambiente_treinado["cappi_dir"],
                      "--modelos-dir", str(ambiente_treinado["modelos"]),
-                     "--device", "cpu", "--saida", str(lpth_saida), "--max-janelas", "3"])
+                     "--device", "cpu", "--saida", str(lpth_saida), "--max-janelas", "3",
+                     # os três, inclusive o smaat encerrado (o padrão são só os ativos)
+                     "--backends", ",".join(um.CT_BACKENDS)])
     assert 0 == li_rc
 
     ldct = json.loads((lpth_saida / ne.CS_ARQUIVO_JSON).read_text())
@@ -319,6 +356,12 @@ def test_untEval_compara_tres_backends_e_persistencia(tmp_path, ambiente_treinad
     assert li_hits == ldct["resultados"]["persistencia"]["1"]["limiares"]["20"]["hits"]
     assert "dif_persistencia" in ldct["bootstrap"]["resultados"]["rainnet"]["1"]
     assert "dif_persistencia" not in ldct["bootstrap"]["resultados"]["persistencia"]["1"]
+
+    # nitidez: a persistência repete um quadro observado -- espectro de um campo real
+    ldct_nit = ldct["nitidez"]
+    assert [[2.0, 8.0], [8.0, 32.0], [32.0, 128.0]] == ldct_nit["bandas_km"]
+    assert set(ldct["resultados"]) == set(ldct_nit["resultados"])
+    assert ldct_nit["resultados"]["persistencia"]["1"]["8-32"] > 0.0
 
     # extrapolação: o núcleo anda 2 px por volume em linha reta, o caso ideal do optical
     # flow -- ela precisa ganhar da persistência com folga no fim do horizonte
@@ -526,10 +569,12 @@ def test_untMain_com_modelos_reais_e_verify(tmp_path, monkeypatch, ambiente_trei
     assert 0 == no.main()
 
     ldct_v = json.loads((lpth_saida / "verify.json").read_text())
-    assert set(ldct_v["backends"]) == set(um.CT_BACKENDS)
+    # o smaat tem atual.pt aqui (a fixture treina os três), mas está encerrado: não roda
+    assert set(ldct_v["backends"]) == set(um.CT_BACKENDS_ATIVOS)
+    assert not (lpth_saida / "smaat").exists()
     assert "fss" in ldct_v["persistencia"]
 
-    for ls_backend in um.CT_BACKENDS:
+    for ls_backend in um.CT_BACKENDS_ATIVOS:
         assert (lpth_saida / ls_backend / "STI_250_06.png").exists()
         assert (lpth_saida / ls_backend / "STI_250.npy").exists()
 

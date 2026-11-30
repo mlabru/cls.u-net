@@ -170,8 +170,10 @@ def test_gera_gifs_com_falha_marca_backends_e_mosaico_e_rotaciona(tmp_path):
     lproc = subprocess.run(["bash", "-c", ls_cmd], env=ldct_env, capture_output=True, text=True)
 
     assert 0 == lproc.returncode, lproc.stderr
-    for ls_gif in ("pytorch", "rainnet", "smaat", "mosaico"):
+    for ls_gif in ("pytorch", "rainnet", "mosaico"):
         assert b"aviso" == (lpth_out / f"CGU_250_now_{ls_gif}.gif").read_bytes()
+    # smaat encerrado: sem slot de GIF
+    assert not (lpth_out / "CGU_250_now_smaat.gif").exists()
     # o "now" anterior do montado virou "prv"
     assert b"anterior" == (lpth_out / "CGU_250_prv_mosaico.gif").read_bytes()
 

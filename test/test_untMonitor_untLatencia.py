@@ -179,7 +179,8 @@ def test_latencia_mede_e_estima(tmp_path):
                          "--ciclo-s", "0", "--saida", str(lpth)])
 
     ldct = json.loads(lpth.read_text())
-    assert 3 == len(ldct["medidas"])
+    # padrão: os backends ativos (o smaat, encerrado, fica de fora)
+    assert ["pytorch", "rainnet"] == [ld["backend"] for ld in ldct["medidas"]]
     assert all(ld["segundos"] > 0 and ld["parametros"] > 0 for ld in ldct["medidas"])
 
     (ldct_est,) = ldct["estimativas"]

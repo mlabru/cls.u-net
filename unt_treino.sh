@@ -35,6 +35,8 @@
 # códigos de saída: 0 = ciclo concluído (com ou sem promoção); 1 = falha
 # (catálogo, manifesto, nenhum backend treinado, avaliação ou rsync).
 #
+# 2026.nov  mlabru  confere_pysteps: aviso no início do ciclo quando o portão exige a
+#                   extrapolação e o pySteps não está instalado
 # 2026.nov  mlabru  referencia.pt reavaliada no teste de cada ciclo (portão do untPromove.py)
 # 2026.nov  mlabru  alvo direto do cron (saiu o "unt_cron.sh treino")
 # 2026.out  mlabru  "main; exit" na mesma linha (edição do script durante o ciclo).
@@ -398,6 +400,40 @@ adquire_lock_do_treino()
 # -------------------------------------------------------------------------------------
 # drive app
 #
+# -------------------------------------------------------------------------------------
+# o portão com [promocao] exige_extrapolacao recusa todo candidato se o untEval não
+# avaliar a extrapolação (pySteps ausente). Avisa no INÍCIO do ciclo, e não depois de
+# dias de treino. Não interrompe: os candidatos ficam gravados e podem ser avaliados e
+# promovidos depois de instalar o pySteps.
+#
+# uso: confere_pysteps
+#
+confere_pysteps()
+{
+    local ls_codigo='
+import sys
+import work.unt_config as uc
+import work.unt_extrapolacao as ux
+if uc.carrega(sys.argv[1]).booleano("promocao", "exige_extrapolacao") and not ux.disponivel():
+    sys.exit(2)
+'
+    local li_codigo_saida=0
+    PYTHONPATH="${UNT_LIB_DIR}/apps${PYTHONPATH:+:${PYTHONPATH}}" \
+        python3 -c "${ls_codigo}" "${UNT_CONFIG}" >> "${UNT_LOG_APP}" 2>> "${UNT_LOG_ERR}" \
+        || li_codigo_saida=$?
+
+    if (( 2 == li_codigo_saida )); then
+        log "[warn]: pySteps ausente e [promocao] exige_extrapolacao = true: o untEval não" \
+            "avalia a extrapolação e o portão vai recusar todos os candidatos deste ciclo."
+    elif (( 0 != li_codigo_saida )); then
+        log "[warn]: não foi possível conferir o pySteps (rc=${li_codigo_saida}); ver ${UNT_LOG_ERR}."
+    fi
+
+    return 0
+
+} # confere_pysteps
+
+# -------------------------------------------------------------------------------------
 main()
 {
     mkdir -p "${UNT_BASE}" "${UNT_LOGS}" "${UNT_STATE}" "${UNT_MODELOS_DIR}" \
@@ -416,6 +452,8 @@ main()
 
     ativa_virtualenv
     muda_para_diretorio "${UNT_PATH}"
+
+    confere_pysteps
 
     # 1. manifesto
     local ls_manifesto

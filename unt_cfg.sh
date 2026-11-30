@@ -15,6 +15,11 @@
 # 25.oflow, que o ambiente de teste (cls.test/tst_setup.sh)
 # exporta; o cls.test ainda não tem o passo do 25.u-net. Não renomear.
 #
+# 2026.nov  mlabru  UNT_CACHE_EXTRAPOLACAO (cache da extrapolação do untEval)
+#
+# 2026.nov  mlabru  smaat fora de UNT_BACKENDS (e do UNT_TREINO_BACKENDS padrão):
+#                   encerrado no fim do ciclo de testes
+#
 # 2026.nov  mlabru  CLS_MAPA_CACHE exportada (= UNT_MAPA_CACHE): o cache do mapa é
 #                   lido por cls_common.nowcast.nwc_mapa, comum com o 25.oflow
 #
@@ -181,8 +186,9 @@ UNT_INSTANCE_LOCK="${UNT_STATE}/.unt.lock"
 # (MDCT_MODULOS_BACKEND) e dos subdiretórios que ele grava. A lista é fixa
 # porque, se o untMain.py falhar antes de criar qualquer subdiretório, ainda
 # é preciso saber quais GIFs marcar como "sem previsão". Ao adicionar um
-# backend no untMain.py, adicioná-lo aqui também.
-UNT_BACKENDS=(pytorch rainnet smaat)
+# backend no untMain.py, adicioná-lo aqui também. O smaat saiu em 2026-11
+# (encerrado: não convergiu) -- nem treino (UNT_TREINO_BACKENDS) nem operação.
+UNT_BACKENDS=(pytorch rainnet)
 
 # GIF montado (backends lado a lado, horário de referência/passo carimbado):
 # <R>_<A>_now_mosaico.gif. O nome casa com untMakGIF.CS_NOME_MOSAICO.
@@ -207,6 +213,11 @@ UNT_CONFIG="${UNT_CONFIG:-${UNT_LIB_DIR}/config.ini}"
 # [env] manifestos de janelas e avaliações de cada ciclo
 UNT_JANELAS_DIR="${UNT_JANELAS_DIR:-${UNT_BASE}/janelas}"
 UNT_AVALIACAO_DIR="${UNT_AVALIACAO_DIR:-${UNT_BASE}/avaliacao}"
+
+# [env] cache das métricas da extrapolação por janela (untEval, unt_cache_extrapolacao):
+# os dias de teste se repetem entre ciclos, e a extrapolação custa ~3 s por janela.
+# Exportado porque o untEval.py o lê do ambiente (--cache-extrapolacao)
+export UNT_CACHE_EXTRAPOLACAO="${UNT_CACHE_EXTRAPOLACAO:-${UNT_BASE}/cache/extrapolacao}"
 
 # [env] backends treinados no ciclo (separados por espaço)
 UNT_TREINO_BACKENDS="${UNT_TREINO_BACKENDS:-${UNT_BACKENDS[*]}}"
@@ -263,7 +274,8 @@ fi
 
 cls_check_test_env "${UNT_PATH}" "${UNT_CATALOG_DB}" "${UNT_CAPPI_DIR}" \
                    "${UNT_MAPA_CACHE}" "${UNT_MODELOS_DIR}" "${UNT_JANELAS_DIR}" \
-                   "${UNT_AVALIACAO_DIR}" "${CS_DESTINO_LOCAL}" || exit 1
+                   "${UNT_AVALIACAO_DIR}" "${UNT_CACHE_EXTRAPOLACAO}" "${CS_DESTINO_LOCAL}" \
+    || exit 1
 
 # < pacote Python comum >--------------------------------------------------------------
 

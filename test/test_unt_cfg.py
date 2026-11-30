@@ -110,7 +110,7 @@ def test_trava_aceita_env_do_tst(tmp_path):
 
 # -------------------------------------------------------------------------------------
 @pytest.mark.parametrize("fs_var", ["UNT_PATH", "UNT_CATALOG_DB", "UNT_CAPPI_DIR",
-                                    "UNT_MAPA_CACHE"])
+                                    "UNT_MAPA_CACHE", "UNT_CACHE_EXTRAPOLACAO"])
 def test_trava_recusa_caminho_fora_da_raiz(tmp_path, fs_var):
     ldct_env = _tst_env(tmp_path / "tst")
     ldct_env[fs_var] = str(tmp_path / "producao" / "x")

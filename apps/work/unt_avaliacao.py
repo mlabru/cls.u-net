@@ -22,6 +22,7 @@ agregação por (rótulo, passo):
 pontuacao(): um escalar para a seleção de época -- média do CSI e do FSS (limiar e
 escala do [promocao], os do portão do untPromove) nos passos em que são definidos.
 
+2026.nov  mlabru  metricas_por_passo / adiciona_metricas (cache da extrapolação no untEval)
 2026.out  mlabru  janelas_com_evento (amostra da métrica de validação)
 2026.out  mlabru  somas() por acumulador e por conjunto (bootstrap por bloco)
 2026.out  mlabru  FSS agregado pelas somas dos termos (fss_somas), não pela média das
@@ -191,19 +192,40 @@ def acumula(fdct_previsoes: dict, fnp_alvos: np.ndarray, *flst_acumuladores: dic
     :param flst_acumuladores: um ou mais rótulo -> passo -> AcumuladorLead (atualizados
                               aqui), ex.: o agregado e o do par radar/alcance da janela
     """
-    li_num_passos = fnp_alvos.shape[0]
-
     for ls_rotulo, lnp_previsao in fdct_previsoes.items():
-        for li_passo in range(1, li_num_passos + 1):
-            ldct_metricas = ov.verifica_lead(lnp_previsao, fnp_alvos[li_passo - 1], li_passo)
+        adiciona_metricas(ls_rotulo, metricas_por_passo(lnp_previsao, fnp_alvos),
+                          *flst_acumuladores)
 
-            if ldct_metricas is None:
-                continue
+# -------------------------------------------------------------------------------------
+def metricas_por_passo(fnp_previsao: np.ndarray, fnp_alvos: np.ndarray) -> dict:
+    """
+    métricas (unt_verify.verifica_lead) de cada passo de uma previsão.
 
-            for ldct_acumuladores in flst_acumuladores:
-                lacumulador = ldct_acumuladores.setdefault(ls_rotulo, {}).setdefault(
-                    li_passo, AcumuladorLead())
-                lacumulador.adiciona(ldct_metricas)
+    :returns: passo (int) -> métricas; os passos além do horizonte ficam de fora
+    """
+    ldct = {}
+
+    for li_passo in range(1, fnp_alvos.shape[0] + 1):
+        ldct_metricas = ov.verifica_lead(fnp_previsao, fnp_alvos[li_passo - 1], li_passo)
+
+        if ldct_metricas is not None:
+            ldct[li_passo] = ldct_metricas
+
+    return ldct
+
+# -------------------------------------------------------------------------------------
+def adiciona_metricas(fs_rotulo: str, fdct_por_passo: dict, *flst_acumuladores: dict) -> None:
+    """
+    soma nos acumuladores as métricas já calculadas de um rótulo (metricas_por_passo, ou
+    lidas do cache da extrapolação).
+
+    :param fdct_por_passo: passo (int) -> métricas
+    """
+    for li_passo, ldct_metricas in fdct_por_passo.items():
+        for ldct_acumuladores in flst_acumuladores:
+            lacumulador = ldct_acumuladores.setdefault(fs_rotulo, {}).setdefault(
+                int(li_passo), AcumuladorLead())
+            lacumulador.adiciona(ldct_metricas)
 
 # -------------------------------------------------------------------------------------
 def somas(fdct_acumuladores: dict) -> dict:

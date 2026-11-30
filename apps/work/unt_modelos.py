@@ -25,6 +25,7 @@ referencia.pt, o melhor já promovido (o portão não deixa o atual cair abaixo 
 escopo: os pares radar/alcance do manifesto de treino. O untMain só roda um backend num
 par coberto pelo escopo do seu atual.pt (lido do .json ao lado, sem carregar os pesos).
 
+2026.nov  mlabru  CT_BACKENDS_ATIVOS (pytorch, rainnet): o smaat encerrado
 2026.nov  mlabru  [rainnet] modo (recursivo = artigo, direto = num_alvos saídas);
                   augment_rotacoes; modo lead só no pytorch
 2026.nov  mlabru  hparam canal_mascara (rainnet/smaat): +1 canal de entrada
@@ -71,6 +72,12 @@ from smaat.SmaAt_UNet import SmaAt_UNet
 
 # backends conhecidos, na ordem do log
 CT_BACKENDS = ("pytorch", "rainnet", "smaat")
+
+# backends ATIVOS: os que entram no ciclo de treino, na operação e na avaliação padrão.
+# O smaat foi encerrado em 2026-11 (não convergiu: nenhuma variante passou da
+# persistência; sem licença e com código derivado de GPL). Fica em CT_BACKENDS só como
+# registro -- ainda treinável à mão (untTrain -b smaat)
+CT_BACKENDS_ATIVOS = ("pytorch", "rainnet")
 
 # versão do formato do checkpoint (gravada) e as que ainda são lidas
 CI_VERSAO_CHECKPOINT = 2

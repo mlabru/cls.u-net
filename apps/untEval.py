@@ -22,7 +22,10 @@ agregado é dominado pelos pares com mais eco):
     [avaliacao]); as somas por bloco vão em "somas_por_bloco" e os intervalos, com a
     diferença de cada backend para a persistência e para a extrapolação, em
     "bootstrap";
-  - MAE/bias: média ponderada pelo número de pixels com eco.
+  - MAE/bias: média ponderada pelo número de pixels com eco;
+  - nitidez (unt_nitidez, informativa): potência espectral por faixa de escala (2-8,
+    8-32, 32-128 km) da previsão / do observado, somada nas janelas -- 1 = tão nítida
+    quanto o observado, < 1 = borrada; em "nitidez".
 
 fluxo de main():
   1. lê o manifesto e escolhe as janelas do conjunto;
@@ -49,8 +52,12 @@ $ python untEval.py --janelas data/janelas/janelas.csv [--split teste]
                     [--backends pytorch,rainnet,smaat] [--device auto]
                     [--saida data/avaliacao/<AAAAMMDDhhmmss>] [--max-janelas N]
                     [--checkpoint ROTULO=CAMINHO ...] [--config config.ini]
-                    [--sem-extrapolacao]
+                    [--sem-extrapolacao] [--cache-extrapolacao DIR]
 
+2026.nov  mlabru  --cache-extrapolacao (unt_cache_extrapolacao): métricas da
+                  extrapolação por janela, reaproveitadas entre ciclos
+2026.nov  mlabru  nitidez (unt_nitidez): razão de potência espectral por faixa
+2026.nov  mlabru  --backends padrão: os ativos (sem o smaat, encerrado)
 2026.nov  mlabru  referência de extrapolação (unt_extrapolacao, Lucas-Kanade do pySteps,
                   portado do 25.oflow); bootstrap também contra ela; --sem-extrapolacao
 2026.nov  mlabru  "sementes": variação entre os candidatos de um grupo de --sementes
@@ -71,6 +78,7 @@ import argparse
 import csv
 import datetime
 import logging
+import os
 import pathlib
 import resource
 import sys
@@ -89,6 +97,7 @@ import cls_common.nowcast.nwc_verify as ov
 
 # model
 import work.unt_avaliacao as ua
+import work.unt_cache_extrapolacao as ucx
 import work.unt_bootstrap as ub
 import work.unt_config as uc
 import work.unt_dataset as uds
@@ -97,6 +106,7 @@ import work.unt_extrapolacao as ux
 import work.unt_inferencia as ui
 import work.unt_janelas as uj
 import work.unt_modelos as um
+import work.unt_nitidez as un
 
 # < constants >--------------------------------------------------------------------------
 
@@ -104,6 +114,9 @@ import work.unt_modelos as um
 CS_PERSISTENCIA = "persistencia"
 CS_EXTRAPOLACAO = "extrapolacao"
 CT_REFERENCIAS = (CS_PERSISTENCIA, CS_EXTRAPOLACAO)
+
+# chave, em fdct_tempos, das janelas de extrapolação lidas do cache (uma entrada por janela)
+CS_CACHE_EXTRAPOLACAO = "extrapolacao_cache"
 
 # arquivos de saída
 CS_ARQUIVO_JSON = "comparacao.json"
@@ -138,7 +151,7 @@ def arg_parse(flst_argv: typing.Optional[list]=None) -> argparse.Namespace:
                          help="diretório dos CAPPI (.npy)")
     lparser.add_argument("--modelos-dir", type=str, default=um.diretorio_modelos_padrao(),
                          help="raiz dos checkpoints (<dir>/<backend>/atual.pt)")
-    lparser.add_argument("--backends", type=str, default=",".join(um.CT_BACKENDS),
+    lparser.add_argument("--backends", type=str, default=",".join(um.CT_BACKENDS_ATIVOS),
                          help="backends avaliados, separados por vírgula")
     lparser.add_argument("--device", type=str, default="auto",
                          help="auto, cpu, cuda, cuda:N ou mps")
@@ -155,6 +168,10 @@ def arg_parse(flst_argv: typing.Optional[list]=None) -> argparse.Namespace:
                               "se existir")
     lparser.add_argument("--sem-extrapolacao", action="store_true",
                          help="não avalia a referência de extrapolação (optical flow)")
+    lparser.add_argument("--cache-extrapolacao", type=str,
+                         default=os.environ.get("UNT_CACHE_EXTRAPOLACAO"),
+                         help="diretório do cache das métricas da extrapolação por janela "
+                              "(padrão $UNT_CACHE_EXTRAPOLACAO; sem ele, sem cache)")
 
     return lparser.parse_args(flst_argv)
 
@@ -280,7 +297,9 @@ def avalia_janela(fs_cappi_dir: str, fjanela, fdct_modelos: dict, fdct_acumulado
                   fdct_tempos: dict, fdct_acumuladores_par: typing.Optional[dict]=None,
                   fdct_acumuladores_bloco: typing.Optional[dict]=None,
                   fi_bloco_s: int=uj.CI_SEGUNDOS_POR_DIA,
-                  fi_intervalo_s: typing.Optional[int]=None) -> None:
+                  fi_intervalo_s: typing.Optional[int]=None,
+                  fdct_acumuladores_nitidez: typing.Optional[dict]=None,
+                  fs_cache_extrapolacao: typing.Optional[str]=None) -> None:
     """
     passo 3: uma janela, todos os backends e as referências, todos os passos.
 
@@ -291,6 +310,9 @@ def avalia_janela(fs_cappi_dir: str, fjanela, fdct_modelos: dict, fdct_acumulado
                                     não separa por bloco)
     :param fi_bloco_s: tamanho do bloco (s), o do split do manifesto
     :param fi_intervalo_s: cadência nominal do manifesto (s); None = sem a extrapolação
+    :param fdct_acumuladores_nitidez: rótulo -> passo -> un.AcumuladorNitidez (None = sem
+                                      a nitidez)
+    :param fs_cache_extrapolacao: diretório do cache da extrapolação (None = sem cache)
     """
     li_num_entradas = len(fjanela.entradas)
 
@@ -299,14 +321,16 @@ def avalia_janela(fs_cappi_dir: str, fjanela, fdct_modelos: dict, fdct_acumulado
     lnp_alvos = lnp_quadros[li_num_entradas:]
     li_num_passos = lnp_alvos.shape[0]
 
-    ldct_previsoes = {CS_PERSISTENCIA: np.repeat(lnp_entradas[-1:], li_num_passos, axis=0)}
+    ldct_persistencia = {CS_PERSISTENCIA: np.repeat(lnp_entradas[-1:], li_num_passos, axis=0)}
 
+    # extrapolação: só métricas e potências (calculadas ou do cache), nunca a previsão
+    ldct_extrapolacao = None
     if fi_intervalo_s is not None:
-        lf_inicio = time.perf_counter()
-        ldct_previsoes[CS_EXTRAPOLACAO] = ux.preve_dbz(
-            lnp_entradas, li_num_passos, intervalos_relativos(fjanela, fi_intervalo_s))
-        fdct_tempos.setdefault(CS_EXTRAPOLACAO, []).append(time.perf_counter() - lf_inicio)
+        ldct_extrapolacao = dados_da_extrapolacao(fjanela, lnp_entradas, lnp_alvos,
+                                                  fi_intervalo_s, fs_cache_extrapolacao,
+                                                  fdct_tempos)
 
+    ldct_previsoes = {}
     for ls_backend, lmodelo in fdct_modelos.items():
         lf_inicio = time.perf_counter()
         ldct_previsoes[ls_backend] = ui.preve_dbz(lmodelo, lnp_entradas, li_num_passos)
@@ -322,7 +346,57 @@ def avalia_janela(fs_cappi_dir: str, fjanela, fdct_modelos: dict, fdct_acumulado
         llst_acumuladores.append(fdct_acumuladores_bloco.setdefault(
             bloco_da_janela(fjanela, fi_bloco_s), {}))
 
+    # na ordem das saídas: referências, depois os modelos
+    ua.acumula(ldct_persistencia, lnp_alvos, *llst_acumuladores)
+
+    if ldct_extrapolacao is not None:
+        ua.adiciona_metricas(CS_EXTRAPOLACAO, ldct_extrapolacao["metricas"], *llst_acumuladores)
+
     ua.acumula(ldct_previsoes, lnp_alvos, *llst_acumuladores)
+
+    if fdct_acumuladores_nitidez is None:
+        return
+
+    un.acumula(ldct_persistencia, lnp_alvos, fdct_acumuladores_nitidez)
+
+    if ldct_extrapolacao is not None:
+        for li_passo, ldct in ldct_extrapolacao["potencias"].items():
+            fdct_acumuladores_nitidez.setdefault(CS_EXTRAPOLACAO, {}).setdefault(
+                li_passo, un.AcumuladorNitidez()).adiciona_potencias(ldct["previsto"],
+                                                                      ldct["observado"])
+
+    un.acumula(ldct_previsoes, lnp_alvos, fdct_acumuladores_nitidez)
+
+# -------------------------------------------------------------------------------------
+def dados_da_extrapolacao(fjanela, fnp_entradas: np.ndarray, fnp_alvos: np.ndarray,
+                          fi_intervalo_s: int, fs_cache: typing.Optional[str],
+                          fdct_tempos: dict) -> dict:
+    """
+    métricas e potências da extrapolação de uma janela: do cache, se houver, senão
+    calculadas (e gravadas no cache). Só o cálculo entra no tempo de inferência.
+
+    :returns: {"metricas": {passo: ...}, "potencias": {passo: ...}} (unt_cache_extrapolacao)
+    """
+    lpth_cache = None if fs_cache is None else ucx.caminho(fs_cache, fjanela)
+
+    if lpth_cache is not None:
+        ldct = ucx.le(lpth_cache)
+
+        if ldct is not None:
+            fdct_tempos.setdefault(CS_CACHE_EXTRAPOLACAO, []).append(1)
+            return ldct
+
+    lf_inicio = time.perf_counter()
+    lnp_previsao = ux.preve_dbz(fnp_entradas, fnp_alvos.shape[0],
+                                intervalos_relativos(fjanela, fi_intervalo_s))
+    fdct_tempos.setdefault(CS_EXTRAPOLACAO, []).append(time.perf_counter() - lf_inicio)
+
+    ldct = ucx.calcula(lnp_previsao, fnp_alvos, ua.metricas_por_passo)
+
+    if lpth_cache is not None:
+        ucx.grava(lpth_cache, ldct)
+
+    return ldct
 
 # -------------------------------------------------------------------------------------
 def desempenho(fdct_modelos: dict, fdct_tempos: dict) -> dict:
@@ -358,13 +432,18 @@ def desempenho_referencias(fdct_tempos: dict) -> dict:
     checkpoints.
     """
     llst_tempos = fdct_tempos.get(CS_EXTRAPOLACAO, [])
+    li_do_cache = len(fdct_tempos.get(CS_CACHE_EXTRAPOLACAO, []))
 
-    if not llst_tempos:
+    if not llst_tempos and not li_do_cache:
         return {}
 
-    return {CS_EXTRAPOLACAO: {"inferencia_ms_media": 1000.0 * float(np.mean(llst_tempos)),
-                              "metodo": "pysteps lucaskanade + semilagrangian",
-                              "limiar_movimento_dbz": ux.CF_LIMIAR_MOVIMENTO_DBZ}}
+    return {CS_EXTRAPOLACAO: {
+        "inferencia_ms_media": 1000.0 * float(np.mean(llst_tempos)) if llst_tempos else None,
+        "janelas_calculadas": len(llst_tempos),
+        "janelas_do_cache": li_do_cache,
+        "versao_cache": ucx.versao_metodo(),
+        "metodo": "pysteps lucaskanade + semilagrangian",
+        "limiar_movimento_dbz": ux.CF_LIMIAR_MOVIMENTO_DBZ}}
 
 # -------------------------------------------------------------------------------------
 def memoria_pico() -> dict:
@@ -443,7 +522,7 @@ def loga_resumo(fdct_resultados: dict) -> None:
     """
     tabela resumida no log: CSI30, FSS30@11 km e MAE por backend e passo.
     """
-    M_LOG.info("[=] backend       passo  CSI20  CSI30  CSI36  FSS30@11  MAE(dBZ)")
+    M_LOG.info("[=] backend       passo  CSI20  CSI30  CSI36  CSI40  FSS30@11  MAE(dBZ)")
 
     for ls_nome, ldct_por_passo in fdct_resultados.items():
         for ls_passo, ldct in ldct_por_passo.items():
@@ -454,6 +533,7 @@ def loga_resumo(fdct_resultados: dict) -> None:
                        f"{_fmt(ldct_lim.get('20', {}).get('csi')):>5}  "
                        f"{_fmt(ldct_lim.get('30', {}).get('csi')):>5}  "
                        f"{_fmt(ldct_lim.get('36', {}).get('csi')):>5}  "
+                       f"{_fmt(ldct_lim.get('40', {}).get('csi')):>5}  "
                        f"{_fmt(lf_fss):>8}  {_fmt(ldct['mae_dbz'], '.1f'):>8}")
 
 # -------------------------------------------------------------------------------------
@@ -480,6 +560,24 @@ def loga_resumo_por_par(fdct_resultados_por_par: dict, fdct_janelas_por_par: dic
             M_LOG.info(f"[=] {ls_par:<10} {ls_nome:<13} {fdct_janelas_por_par[ls_par]:>7}  "
                        f"{_fmt(_csi30(ldct_p3)):>9}  {_fmt(_csi30(ldct_p6)):>9}  "
                        f"{_fmt(_fss30_11(ldct_p3)):>12}  {_fmt(_fss30_11(ldct_p6)):>12}")
+
+# -------------------------------------------------------------------------------------
+def loga_nitidez(fdct_nitidez: dict) -> None:
+    """
+    tabela da nitidez no log: razão previsão / observado por faixa em +30 e +60 min.
+    """
+    llst_bandas = [un.chave_banda(lt) for lt in un.CT_BANDAS_KM]
+
+    M_LOG.info("[=] nitidez (potência previsão / observado; 1 = nítida, < 1 = borrada)")
+    ls_cabecalho = "  ".join(format(ls_banda + " km", ">11") for ls_banda in llst_bandas)
+    M_LOG.info(f"[=] rótulo          passo  {ls_cabecalho}")
+
+    for ls_rotulo, ldct_por_passo in fdct_nitidez.items():
+        for ls_passo in ("3", "6"):
+            ldct = ldct_por_passo.get(ls_passo, {})
+            ls_valores = "  ".join(format(_fmt(ldct.get(ls_banda)), ">11")
+                                   for ls_banda in llst_bandas)
+            M_LOG.info(f"[=] {ls_rotulo:<15} +{int(ls_passo) * 10:>3}m  {ls_valores}")
 
 # < bootstrap >--------------------------------------------------------------------------
 
@@ -689,6 +787,7 @@ def main(flst_argv: typing.Optional[list]=None) -> int:
     ldct_acumuladores = {}
     ldct_acumuladores_par = {}
     ldct_acumuladores_bloco = {}
+    ldct_acumuladores_nitidez = {}
     ldct_tempos = {}
     li_bloco_s = int(ldct_manifesto.get("bloco_split_s", uj.CI_SEGUNDOS_POR_DIA))
     li_intervalo_s = None
@@ -700,12 +799,13 @@ def main(flst_argv: typing.Optional[list]=None) -> int:
     for li_indice, ljanela in enumerate(llst_janelas, start=1):
         avalia_janela(largs.cappi_dir, ljanela, ldct_modelos, ldct_acumuladores, ldct_tempos,
                       ldct_acumuladores_par, ldct_acumuladores_bloco, li_bloco_s,
-                      li_intervalo_s)
+                      li_intervalo_s, ldct_acumuladores_nitidez, largs.cache_extrapolacao)
 
         if 0 == li_indice % 50:
             M_LOG.info(f"[+] {li_indice}/{len(llst_janelas)} janelas avaliadas...")
 
     ldct_resultados = ua.resume(ldct_acumuladores)
+    ldct_nitidez = un.resume(ldct_acumuladores_nitidez)
     ldct_resultados_por_par = {ls_par: ua.resume(ldct_acumuladores_par[ls_par])
                                for ls_par in sorted(ldct_acumuladores_par)}
 
@@ -743,6 +843,8 @@ def main(flst_argv: typing.Optional[list]=None) -> int:
                        "somas_por_bloco": ldct_somas_por_bloco,
                        "bootstrap": ldct_bootstrap,
                        "sementes": ldct_sementes,
+                       "nitidez": {"bandas_km": [list(lt) for lt in un.CT_BANDAS_KM],
+                                   "resultados": ldct_nitidez},
                        "criado_em": ls_carimbo}
 
     ov.grava_json(ldct_comparacao, lpth_saida / CS_ARQUIVO_JSON)
@@ -754,6 +856,7 @@ def main(flst_argv: typing.Optional[list]=None) -> int:
     if len(ldct_resultados_por_par) > 1:
         loga_resumo_por_par(ldct_resultados_por_par, ldct_janelas_por_par)
 
+    loga_nitidez(ldct_nitidez)
     loga_bootstrap(ldct_bootstrap, largs.config)
     loga_sementes(ldct_sementes)
 

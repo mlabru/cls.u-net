@@ -42,6 +42,7 @@ $ python untMain.py --radar CGU --alcance 400 [--catalog catalog.db]
                     [--preset nwc400v2] [--quality-max 0] [--target EPOCH]
                     [--verify] [--historico-previsoes DIR]
 
+2026.nov  mlabru  smaat fora de MDCT_MODULOS_BACKEND (encerrado; CT_BACKENDS_ATIVOS)
 2026.nov  mlabru  verificação tardia de todos os leads (--historico-previsoes,
                   unt_historico, portado do oflMain): verify.json ganha
                   "por_lead" (o topo continua sendo o lead do target, +1);
@@ -132,13 +133,14 @@ import work.unt_modelos as um
 
 # < constants >--------------------------------------------------------------------------
 
-# backends de nowcast: nome -> módulo Python. Todo módulo listado aqui
-# expõe gera_nowcast() (ver nwc_backend_comum). A ordem é a ordem do log.
-# Ao adicionar um backend, incluí-lo também em UNT_BACKENDS (unt_cfg.sh).
+# backends de nowcast em operação: nome -> módulo Python. Todo módulo listado aqui
+# expõe gera_nowcast() (ver nwc_backend_comum). A ordem é a ordem do log. São os
+# unt_modelos.CT_BACKENDS_ATIVOS: o smaat (encerrado em 2026-11) não roda mais, nem com
+# um atual.pt antigo no diretório. Ao mudar a lista, mudar também UNT_BACKENDS
+# (unt_cfg.sh).
 MDCT_MODULOS_BACKEND = {
     "pytorch": "work.unt_pytorch",
     "rainnet": "work.unt_rainnet",
-    "smaat": "work.unt_smaat",
 }
 
 # número de passos previstos por backend (6 x 10 min = 1 hora)

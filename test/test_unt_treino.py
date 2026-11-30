@@ -10,6 +10,7 @@ retomadas abandonadas; rsync sem retomadas/temporários e com os links;
 destino remoto barrado em CLS_ENV=test; aviso dos alertas por par do
 untPromove) e do executa_monitor do unt_run.sh
 
+2026.nov  mlabru  confere_pysteps (aviso quando o portão exige a extrapolação sem pySteps)
 2026.nov  mlabru  sem o teste do unt_cron.sh (removido: o cron chama o
                   unt_treino.sh direto)
 2026.out  mlabru  avisa_alertas_por_par
@@ -262,6 +263,30 @@ def test_avisa_alertas_por_par_so_da_decisao_nova(tmp_path):
     # backend sem registro
     lproc = _bash(_sem_main("[ 0 -eq $(linhas_do_registro rainnet) ]"), ldct_env)
     assert 0 == lproc.returncode, lproc.stderr
+
+# < pySteps >--------------------------------------------------------------------------
+
+@pytest.mark.parametrize("fb_exige,fb_com_pysteps,fb_avisa", [(True, False, True),
+                                                               (True, True, False),
+                                                               (False, False, False)])
+def test_confere_pysteps(tmp_path, fb_exige, fb_com_pysteps, fb_avisa):
+    # o portão com exige_extrapolacao recusa tudo sem pySteps: aviso no início do ciclo
+    ldct_env = _ambiente(tmp_path)
+    lpth_ini = pathlib.Path(ldct_env["UNT_CONFIG"])
+    lpth_ini.write_text(lpth_ini.read_text() +
+                        f"\n[promocao]\nexige_extrapolacao = {str(fb_exige).lower()}\n")
+
+    if not fb_com_pysteps:
+        # pacote falso à frente do instalado: "import pysteps" falha
+        (tmp_path / "falso" / "pysteps").mkdir(parents=True)
+        (tmp_path / "falso" / "pysteps" / "__init__.py").write_text("raise ImportError('falso')\n")
+        ldct_env["PYTHONPATH"] = f"{tmp_path / 'falso'}:{ldct_env.get('PYTHONPATH', '')}"
+
+    lproc = _bash(_sem_main("confere_pysteps"), ldct_env)
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert fb_avisa == ("pySteps ausente" in lproc.stderr), lproc.stderr
+    assert "não foi possível conferir" not in lproc.stderr
 
 # < monitor >--------------------------------------------------------------------------
 
