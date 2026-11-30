@@ -5,7 +5,7 @@ Copyright (c) 1995-2026, Instituto de Controle do Espaço Aéreo
 
 unt_avaliacao
 
-agregação das métricas de verificação (unt_verify) ao longo de várias janelas e passos,
+agregação das métricas de verificação (nwc_verify) ao longo de várias janelas e passos,
 comum à avaliação comparativa (untEval) e à seleção de época no treino (unt_treino):
 o treino escolhe o modelo pelo MESMO critério com que ele é julgado depois.
 
@@ -39,10 +39,12 @@ import typing
 # numPy
 import numpy as np
 
+# nowcast comum (pacote cls_common, repo cls.common, via CLS_PYLIB)
+import cls_common.nowcast.nwc_verify as ov
+
 # model
 import work.unt_dataset as uds
 import work.unt_inferencia as ui
-import work.unt_verify as ov
 
 # < logging >----------------------------------------------------------------------------
 
@@ -78,7 +80,7 @@ class AcumuladorLead:
 
     def adiciona(self, fdct_metricas: dict) -> None:
         """
-        :param fdct_metricas: saída de unt_verify.calcula_metricas
+        :param fdct_metricas: saída de nwc_verify.calcula_metricas
         """
         self.janelas += 1
 
@@ -234,7 +236,7 @@ def pontuacao(fdct_por_passo: dict, fs_limiar: str, fs_escala: str) -> typing.Op
 
     :param fdct_por_passo: passo (texto) -> resumo, de um rótulo
     :param fs_limiar: limiar em dBZ, como chave ("30")
-    :param fs_escala: escala do FSS em km, como chave ("20")
+    :param fs_escala: escala do FSS em km, como chave ("21")
 
     :returns: pontuação, ou None se nenhuma métrica foi definida (nenhum evento)
     """

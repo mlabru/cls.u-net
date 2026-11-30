@@ -39,9 +39,15 @@ esse número de itens entre todos os (janela, lead).
 
 retomada: com fpth_retomada, o estado completo (rede, otimizador, escalonadores,
 melhores épocas, histórico, sementes) é gravado a cada época; fb_retoma continua dali.
-Os recortes aleatórios do dataset não retomam a mesma sequência (o contador é por
-processo).
 
+recortes e aumentos reprodutíveis: o sampler do treino (AmostradorPorEpoca) entrega ao
+dataset (época, índice), e o sorteio do item usa [semente, época, índice]. Ele roda no
+processo principal, então vale também com workers persistentes: o mesmo treino sai igual
+com qualquer número de workers, e a retomada repete os recortes da época retomada.
+
+2026.nov  mlabru  rollout com canal_mascara: a máscara fica no fim da janela
+2026.nov  mlabru  AmostradorPorEpoca: sorteio do item por [semente, época, índice], não
+                  mais por um contador de cada worker (dependia de num_workers)
 2026.nov  mlabru  perda e realimentação pelo espaço da regressão (um.regressao), não
                   pelo backend: o smaat com regressao = log usa log-cosh, como o rainnet
 2026.out  mlabru  rede colapsada (saída constante) no início do treino -> TreinoColapsou
@@ -78,7 +84,7 @@ import numpy as np
 # pyTorch
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, RandomSampler
+from torch.utils.data import DataLoader, RandomSampler, Sampler
 
 # model
 import work.unt_avaliacao as ua
@@ -102,7 +108,8 @@ CI_VERSAO_RETOMADA = 1
 CT_HPARAMS_DA_RETOMADA = ("backend", "modo", "num_entradas", "num_alvos", "largura_base",
                           "recorte_px", "batch", "bins_dbz", "peso_bins", "blocos_por_nivel",
                           "kernels_per_layer", "reduction_ratio", "selecao",
-                          "media_metrica", "limites_peso_dbz", "peso_dbz", "regressao")
+                          "media_metrica", "limites_peso_dbz", "peso_dbz", "regressao",
+                          "canal_mascara", "augment_rotacoes")
 
 # < logging >----------------------------------------------------------------------------
 
@@ -250,7 +257,8 @@ def calcula_perda(frede: nn.Module, fdct_lote: dict, fdct_hparams: dict,
     if um.CS_MODO_RECURSIVO != fdct_hparams["modo"]:
         return lperda_regressao(frede(fdct_lote["x"]), fdct_lote["y"], fdct_lote["m"])
 
-    return perda_rollout(frede, fdct_lote, ls_regressao, lperda_regressao)
+    return perda_rollout(frede, fdct_lote, ls_regressao, lperda_regressao,
+                         bool(fdct_hparams.get("canal_mascara", False)))
 
 # -------------------------------------------------------------------------------------
 def realimenta(fprevisto: torch.Tensor, fs_regressao: str) -> torch.Tensor:
@@ -267,8 +275,24 @@ def realimenta(fprevisto: torch.Tensor, fs_regressao: str) -> torch.Tensor:
     return fprevisto.clamp(lf_min, lf_max)
 
 # -------------------------------------------------------------------------------------
+def avanca_janela(fx: torch.Tensor, frealimentado: torch.Tensor,
+                  fb_canal_mascara: bool) -> torch.Tensor:
+    """
+    janela do rollout depois de um passo (como unt_dados *.avanca_janela na inferência):
+    sai o quadro mais antigo, entra a saída realimentada; com canal_mascara a máscara de
+    cobertura (último canal) fica no fim.
+
+    :param fx: (B, quadros [+ 1 máscara], H, W)
+    :param frealimentado: (B, 1, H, W)
+    """
+    if not fb_canal_mascara:
+        return torch.cat([fx[:, 1:], frealimentado], dim=1)
+
+    return torch.cat([fx[:, 1:-1], frealimentado, fx[:, -1:]], dim=1)
+
+# -------------------------------------------------------------------------------------
 def perda_rollout(frede: nn.Module, fdct_lote: dict, fs_regressao: str,
-                  fperda_regressao) -> torch.Tensor:
+                  fperda_regressao, fb_canal_mascara: bool=False) -> torch.Tensor:
     """
     modo recursivo: t+1 realimentado nos K = y.shape[1] passos do lote (passos_rollout),
     como na previsão; perda média dos K passos. Com K = 1 é o treino t+1 dos artigos.
@@ -284,7 +308,8 @@ def perda_rollout(frede: nn.Module, fdct_lote: dict, fs_regressao: str,
                                             fdct_lote["m"][:, li_passo:li_passo + 1]))
 
         if li_passo + 1 < li_passos:
-            lx = torch.cat([lx[:, 1:], realimenta(lprevisto, fs_regressao).to(lx.dtype)], dim=1)
+            lx = avanca_janela(lx, realimenta(lprevisto, fs_regressao).to(lx.dtype),
+                               fb_canal_mascara)
 
     return torch.stack(llst_perdas).mean()
 
@@ -312,18 +337,40 @@ def itens_por_epoca(fdataset, fdct_hparams: dict) -> int:
     return len(fdataset.janelas)
 
 # -------------------------------------------------------------------------------------
+class AmostradorPorEpoca(Sampler):
+    """
+    embrulha o sampler do treino e entrega (época, índice) ao dataset, que sorteia o
+    recorte e o aumento por [semente, época, índice]. treina() ajusta `epoca` antes de
+    cada época; o sampler é iterado no processo principal, então a época chega aos
+    workers mesmo persistentes.
+    """
+    def __init__(self, fsampler: Sampler):
+        self.sampler = fsampler
+        self.epoca = 0
+
+    def __iter__(self):
+        li_epoca = self.epoca
+
+        for li_indice in self.sampler:
+            yield (li_epoca, int(li_indice))
+
+    def __len__(self) -> int:
+        return len(self.sampler)
+
+# -------------------------------------------------------------------------------------
 def monta_carregador(fdataset, fdct_hparams: dict, fdevice: torch.device,
                      fb_treino: bool) -> DataLoader:
     """
-    DataLoader do conjunto: treino com itens_por_epoca() sorteados por época,
-    validação inteira e na ordem.
+    DataLoader do conjunto: treino com itens_por_epoca() sorteados por época (e a época
+    junto de cada índice, AmostradorPorEpoca), validação inteira e na ordem.
     """
     lsampler = None
 
     if fb_treino and len(fdataset) > 0:
         li_itens = itens_por_epoca(fdataset, fdct_hparams)
         lb_reposicao = li_itens > len(fdataset)
-        lsampler = RandomSampler(fdataset, replacement=lb_reposicao, num_samples=li_itens)
+        lsampler = AmostradorPorEpoca(RandomSampler(fdataset, replacement=lb_reposicao,
+                                                    num_samples=li_itens))
 
     li_workers = fdct_hparams["workers"]
 
@@ -820,6 +867,9 @@ def treina(frede: nn.Module, fds_treino, fds_validacao, fdct_hparams: dict,
 
     while not lestado.encerrado and lestado.epoca < fdct_hparams["epocas"]:
         lestado.epoca += 1
+
+        if isinstance(ldct_carregadores["treino"].sampler, AmostradorPorEpoca):
+            ldct_carregadores["treino"].sampler.epoca = lestado.epoca
 
         ldct_registro = _uma_epoca(frede, ldct_carregadores, fds_validacao, fdct_hparams,
                                    fdevice, ldct_perdas, ldct_otimizacao, ldtype_amp, lestado)

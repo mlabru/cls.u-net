@@ -10,6 +10,7 @@ persistência x 6 passos) e untMain com checkpoints reais (backends_treinados,
 verify.json com FSS); candidato sem promoção -> untEval --checkpoint ->
 untPromove (recusa, --forca, --reverte); escopo no untMain
 
+2026.nov  mlabru  untEval com a referência de extrapolação (com pySteps)
 2026.nov  mlabru  untTrain --sementes (grupo, retomada, sem semente duplicada) e
                   resumo "sementes" do untEval
 2026.out  mlabru  semente fixa também na inicialização da rede; nova semente se colapsa
@@ -38,6 +39,7 @@ import untMain as no
 import untPromove as np_
 import untTrain as nt
 import work.unt_avaliacao as ua
+import work.unt_extrapolacao as ux
 import work.unt_inferencia as ui
 import work.unt_modelos as um
 
@@ -285,7 +287,9 @@ def test_untEval_compara_tres_backends_e_persistencia(tmp_path, ambiente_treinad
     assert 0 == li_rc
 
     ldct = json.loads((lpth_saida / ne.CS_ARQUIVO_JSON).read_text())
-    assert set(ldct["resultados"]) == {"persistencia", *um.CT_BACKENDS}
+    lset_referencias = {"persistencia", "extrapolacao"} if ux.disponivel() else {"persistencia"}
+    li_rotulos = len(lset_referencias) + len(um.CT_BACKENDS)
+    assert set(ldct["resultados"]) == {*lset_referencias, *um.CT_BACKENDS}
     assert [str(li) for li in range(1, 7)] == list(ldct["resultados"]["rainnet"])
     assert set(ldct["desempenho"]) == set(um.CT_BACKENDS)
     assert ldct["desempenho"]["smaat"]["inferencia_ms_media"] > 0
@@ -296,12 +300,12 @@ def test_untEval_compara_tres_backends_e_persistencia(tmp_path, ambiente_treinad
     ldct_p6 = ldct["resultados"]["persistencia"]["6"]
     assert ldct_p1["limiares"]["20"]["csi"] > 0.3
     assert ldct_p1["limiares"]["20"]["csi"] > ldct_p6["limiares"]["20"]["csi"]
-    assert ldct_p1["fss"]["30"]["20"] >= ldct_p1["fss"]["30"]["1"]
+    assert ldct_p1["fss"]["30"]["21"] >= ldct_p1["fss"]["30"]["1"]
 
     with (lpth_saida / ne.CS_ARQUIVO_CSV).open() as larq:
         llst_linhas = list(csv.DictReader(larq))
-    assert 4 * 6 == len(llst_linhas)
-    assert "fss30_10km" in llst_linhas[0]
+    assert li_rotulos * 6 == len(llst_linhas)
+    assert "fss30_11km" in llst_linhas[0]
     assert "par" not in llst_linhas[0]
 
     # um só par no catálogo sintético: o resultado do par é o agregado
@@ -316,9 +320,17 @@ def test_untEval_compara_tres_backends_e_persistencia(tmp_path, ambiente_treinad
     assert "dif_persistencia" in ldct["bootstrap"]["resultados"]["rainnet"]["1"]
     assert "dif_persistencia" not in ldct["bootstrap"]["resultados"]["persistencia"]["1"]
 
+    # extrapolação: o núcleo anda 2 px por volume em linha reta, o caso ideal do optical
+    # flow -- ela precisa ganhar da persistência com folga no fim do horizonte
+    if ux.disponivel():
+        assert "dif_extrapolacao" in ldct["bootstrap"]["resultados"]["rainnet"]["1"]
+        assert ldct["desempenho_referencias"]["extrapolacao"]["inferencia_ms_media"] > 0
+        lf_extr = ldct["resultados"]["extrapolacao"]["6"]["limiares"]["20"]["csi"]
+        assert lf_extr > ldct_p6["limiares"]["20"]["csi"] + 0.1
+
     with (lpth_saida / ne.CS_ARQUIVO_CSV_POR_PAR).open() as larq:
         llst_linhas_par = list(csv.DictReader(larq))
-    assert 4 * 6 == len(llst_linhas_par)
+    assert li_rotulos * 6 == len(llst_linhas_par)
     assert {"STI_250"} == {ldct_linha["par"] for ldct_linha in llst_linhas_par}
 
 # -------------------------------------------------------------------------------------
@@ -366,7 +378,7 @@ def test_untEval_separa_por_par(tmp_path, ambiente_treinado):
 
     with (lpth_saida / ne.CS_ARQUIVO_CSV_POR_PAR).open() as larq:
         llst_linhas = list(csv.DictReader(larq))
-    assert 2 * 2 * 6 == len(llst_linhas)
+    assert 2 * len(ldct["resultados"]) * 6 == len(llst_linhas)
     assert "par" == list(llst_linhas[0])[0]
 
 # -------------------------------------------------------------------------------------
@@ -472,7 +484,7 @@ def test_candidato_avaliado_promovido_e_revertido(tmp_path, ambiente_treinado):
                          "--device", "cpu", "--saida", str(lpth_aval), "--max-janelas", "3",
                          "--checkpoint", f"rainnet_candidato={lpth_candidato}"])
     ldct_aval = json.loads((lpth_aval / ne.CS_ARQUIVO_JSON).read_text())
-    assert {"persistencia", "rainnet", "rainnet_candidato"} == set(ldct_aval["resultados"])
+    assert {"persistencia", "rainnet", "rainnet_candidato"} <= set(ldct_aval["resultados"])
     assert um.sha256_de_arquivo(lpth_candidato) == \
         ldct_aval["desempenho"]["rainnet_candidato"]["sha256"]
 

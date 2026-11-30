@@ -16,15 +16,21 @@ fluxo de main():
      --rotulo, sha256 igual), o atual.pt de agora (se houver), a referencia.pt (se
      houver e for outro arquivo, sob <backend>_referencia) e a persistência, no
      conjunto exigido ([promocao] split);
-  3. julga ([promocao]): em cada passo, CSI e FSS (limiar/escala do config) do
-     candidato >= os do atual - tolerancia, >= os da referência - tolerancia e > os da
-     persistência + margem; o mesmo
+  3. julga ([promocao]): em cada passo, CSI e FSS (limiar/escala do config, e também
+     em cada limiares_extras_dbz) do candidato >= os do atual - tolerancia, >= os da
+     referência - tolerancia, > os da persistência + margem e, com exige_extrapolacao,
+     > os da extrapolação (optical flow) + margem_extrapolacao; com faixa_freq_bias, o
+     frequency bias do candidato em cada limiar julgado fica dentro da faixa (pega a
+     rede que apaga os núcleos ou infla a chuva, que o CSI/FSS em escala grande deixa
+     passar); o mesmo
      critério em cada par radar/alcance (resultados_por_par, pares com ao menos
      min_janelas_par janelas) gera só ALERTAS: o agregado é dominado pelos pares com
      mais eco e pode esconder a piora de um radar, mas um par sozinho tem poucos
      eventos e é ruidoso demais para bloquear. Com significancia = true, também o
      intervalo do bootstrap por bloco (unt_bootstrap) da diferença candidato -
-     persistência precisa ficar acima da margem;
+     persistência precisa ficar acima da margem (só no limiar principal) e, com
+     nao_inferioridade, o da diferença candidato - atual (e - referência) não pode
+     descer abaixo de -tolerancia: a tolerância deixa de ser decidida pelo ruído;
   4. aprovado (ou --forca): anterior.pt <- o atual, atual.pt <- o candidato (trocas
      atômicas de link; o cron pega o novo na próxima passada); referencia.pt <- o
      candidato se ele supera a referência SEM tolerância (CSI e FSS >= em todos os
@@ -51,6 +57,9 @@ $ python untPromove.py -b rainnet --candidato data/modelos/rainnet/rainnet_<UTC>
                        [--config config.ini] [--forca]
 $ python untPromove.py -b rainnet --reverte [--modelos-dir ./data/modelos]
 
+2026.nov  mlabru  limiares_extras_dbz, faixa_freq_bias, exige_extrapolacao (referência
+                  de optical flow do untEval) e nao_inferioridade (bootstrap pareado
+                  candidato - atual)
 2026.nov  mlabru  referencia.pt: o melhor já promovido; candidato >= referência - tolerancia
 2026.out  mlabru  [promocao] significancia: IC do bootstrap por bloco (somas_por_bloco)
 2026.out  mlabru  alertas por par radar/alcance (resultados_por_par do untEval)
@@ -79,8 +88,9 @@ import work.unt_modelos as um
 # registro das decisões, em <modelos>/<backend>/
 CS_ARQUIVO_REGISTRO = "promocoes.jsonl"
 
-# rótulo da persistência no comparacao.json (o mesmo de untEval.CS_PERSISTENCIA)
+# rótulos das referências no comparacao.json (os mesmos do untEval)
 CS_PERSISTENCIA = "persistencia"
+CS_EXTRAPOLACAO = "extrapolacao"
 
 # sufixo do rótulo da referencia.pt no comparacao.json (untEval --checkpoint
 # <backend>_referencia=...), quando ela não é o próprio atual.pt
@@ -112,6 +122,15 @@ class SCriterio(typing.NamedTuple):
     reamostras: int = 2000
     nivel_confianca: float = 0.90
     semente: int = 42
+    # limiares (dBZ, como chave) julgados além do principal, ex.: ("36",)
+    limiares_extras: tuple = ()
+    # (mínimo, máximo) do frequency bias do candidato; None = sem a faixa
+    faixa_freq_bias: typing.Optional[tuple] = None
+    # o candidato precisa superar também a extrapolação (optical flow)
+    exige_extrapolacao: bool = False
+    margem_extrapolacao: float = 0.0
+    # com significancia: IC da diferença candidato - atual (e - referência) >= -tolerancia
+    nao_inferioridade: bool = False
 
 # -------------------------------------------------------------------------------------
 class SJulgamento(typing.NamedTuple):
@@ -165,9 +184,18 @@ def criterio_do_config(fconfig: uc.SConfig) -> SCriterio:
     [promocao] -> SCriterio.
     """
     ltpl_passos = tuple(int(lf) for lf in fconfig.lista_reais("promocao", "passos"))
+    ls_limiar = uc.chave_numerica(fconfig.texto("promocao", "limiar_dbz"))
+    ltpl_extras = tuple(ls for ls in (uc.chave_numerica(str(lf)) for lf in
+                                      fconfig.lista_reais("promocao", "limiares_extras_dbz"))
+                        if ls != ls_limiar)
+
+    llst_faixa = fconfig.lista_reais("promocao", "faixa_freq_bias")
+
+    if llst_faixa and (2 != len(llst_faixa) or llst_faixa[0] >= llst_faixa[1]):
+        raise ValueError(f"[promocao] faixa_freq_bias: mínimo, máximo (recebeu {llst_faixa})")
 
     return SCriterio(passos=ltpl_passos,
-                     limiar_dbz=uc.chave_numerica(fconfig.texto("promocao", "limiar_dbz")),
+                     limiar_dbz=ls_limiar,
                      escala_fss_km=uc.chave_numerica(fconfig.texto("promocao", "escala_fss_km")),
                      tolerancia=fconfig.real("promocao", "tolerancia"),
                      margem_persistencia=fconfig.real("promocao", "margem_persistencia"),
@@ -177,38 +205,97 @@ def criterio_do_config(fconfig: uc.SConfig) -> SCriterio:
                      min_blocos=fconfig.inteiro("promocao", "min_blocos"),
                      reamostras=fconfig.inteiro("avaliacao", "reamostras"),
                      nivel_confianca=fconfig.real("avaliacao", "nivel_confianca"),
-                     semente=fconfig.inteiro("avaliacao", "semente"))
+                     semente=fconfig.inteiro("avaliacao", "semente"),
+                     limiares_extras=ltpl_extras,
+                     faixa_freq_bias=tuple(llst_faixa) if llst_faixa else None,
+                     exige_extrapolacao=fconfig.booleano("promocao", "exige_extrapolacao"),
+                     margem_extrapolacao=fconfig.real("promocao", "margem_extrapolacao"),
+                     nao_inferioridade=fconfig.booleano("promocao", "nao_inferioridade"))
+
+# -------------------------------------------------------------------------------------
+def _sufixo(fs_limiar: str, fcriterio: SCriterio) -> str:
+    """
+    sufixo do nome da métrica: "" no limiar principal ("csi", "fss"), o limiar nos
+    extras ("csi36", "fss36").
+    """
+    return "" if fs_limiar == fcriterio.limiar_dbz else fs_limiar
+
+# -------------------------------------------------------------------------------------
+def metricas_julgadas(fcriterio: SCriterio) -> list:
+    """
+    nomes das métricas comparadas com atual/referência/persistência/extrapolação:
+    csi e fss no limiar principal e csi<L>/fss<L> em cada limiar extra.
+    """
+    llst = []
+
+    for ls_limiar in (fcriterio.limiar_dbz,) + tuple(fcriterio.limiares_extras):
+        ls_sufixo = _sufixo(ls_limiar, fcriterio)
+        llst += [f"csi{ls_sufixo}", f"fss{ls_sufixo}"]
+
+    return llst
 
 # -------------------------------------------------------------------------------------
 def metricas_do_passo(fdct_resultados: dict, fs_rotulo: str, fi_passo: int,
                       fcriterio: SCriterio) -> dict:
     """
-    CSI e FSS de um rótulo num passo (None quando indefinidos ou ausentes).
+    CSI, FSS e frequency bias de um rótulo num passo, no limiar principal ("csi", "fss",
+    "freq_bias") e em cada limiar extra ("csi36"...); None quando indefinidos ou
+    ausentes.
     """
     ldct_passo = fdct_resultados.get(fs_rotulo, {}).get(str(fi_passo), {})
+    ldct = {}
 
-    lf_csi = ldct_passo.get("limiares", {}).get(fcriterio.limiar_dbz, {}).get("csi")
-    lf_fss = ldct_passo.get("fss", {}).get(fcriterio.limiar_dbz, {}).get(fcriterio.escala_fss_km)
+    for ls_limiar in (fcriterio.limiar_dbz,) + tuple(fcriterio.limiares_extras):
+        ls_sufixo = _sufixo(ls_limiar, fcriterio)
+        ldct_lim = ldct_passo.get("limiares", {}).get(ls_limiar, {})
 
-    return {"csi": lf_csi, "fss": lf_fss}
+        ldct[f"csi{ls_sufixo}"] = ldct_lim.get("csi")
+        ldct[f"fss{ls_sufixo}"] = ldct_passo.get("fss", {}).get(ls_limiar, {}).get(
+            fcriterio.escala_fss_km)
+        ldct[f"freq_bias{ls_sufixo}"] = ldct_lim.get("freq_bias")
+
+    return ldct
+
+# -------------------------------------------------------------------------------------
+def _confere_freq_bias(fi_passo: int, fdct_candidato: dict, fcriterio: SCriterio) -> list:
+    """
+    motivos de recusa pela faixa de frequency bias (indefinido não é motivo: sem evento
+    observado no limiar).
+    """
+    if fcriterio.faixa_freq_bias is None:
+        return []
+
+    lf_min, lf_max = fcriterio.faixa_freq_bias
+    llst_motivos = []
+
+    for ls_limiar in (fcriterio.limiar_dbz,) + tuple(fcriterio.limiares_extras):
+        lf_bias = fdct_candidato.get(f"freq_bias{_sufixo(ls_limiar, fcriterio)}")
+
+        if lf_bias is not None and not lf_min <= lf_bias <= lf_max:
+            llst_motivos.append(f"passo {fi_passo}: frequency bias {ls_limiar} dBZ "
+                                f"{lf_bias:.3f} fora da faixa [{lf_min:g}, {lf_max:g}]")
+
+    return llst_motivos
 
 # -------------------------------------------------------------------------------------
 def _compara_passo(fi_passo: int, fdct_candidato: dict, fdct_atual: typing.Optional[dict],
                    fdct_persistencia: dict, fcriterio: SCriterio,
                    fb_ignora_indefinidos: bool=False,
-                   fdct_referencia: typing.Optional[dict]=None) -> list:
+                   fdct_referencia: typing.Optional[dict]=None,
+                   fdct_extrapolacao: typing.Optional[dict]=None) -> list:
     """
     motivos de recusa num passo (lista vazia = passa).
 
     :param fb_ignora_indefinidos: métrica indefinida não é motivo (num par, falta de
                                   eventos não é piora)
     :param fdct_referencia: métricas da referencia.pt, quando ela não é o atual
+    :param fdct_extrapolacao: métricas da extrapolação (exige_extrapolacao), ou None
     """
     llst_motivos = []
 
-    for ls_metrica in ("csi", "fss"):
-        lf_cand = fdct_candidato[ls_metrica]
-        lf_pers = fdct_persistencia[ls_metrica]
+    for ls_metrica in metricas_julgadas(fcriterio):
+        lf_cand = fdct_candidato.get(ls_metrica)
+        lf_pers = fdct_persistencia.get(ls_metrica)
 
         if lf_cand is None or lf_pers is None:
             if fb_ignora_indefinidos:
@@ -226,19 +313,45 @@ def _compara_passo(fi_passo: int, fdct_candidato: dict, fdct_atual: typing.Optio
             llst_motivos.append(f"passo {fi_passo}: {ls_metrica} {lf_cand:.3f} não supera a "
                                 f"persistência {lf_pers:.3f} (+{fcriterio.margem_persistencia})")
 
-        lf_atual = None if fdct_atual is None else fdct_atual[ls_metrica]
+        llst_motivos += _compara_extrapolacao(fi_passo, ls_metrica, lf_cand, fdct_extrapolacao,
+                                              fcriterio, fb_ignora_indefinidos)
+
+        lf_atual = None if fdct_atual is None else fdct_atual.get(ls_metrica)
 
         if lf_atual is not None and lf_cand < lf_atual - fcriterio.tolerancia:
             llst_motivos.append(f"passo {fi_passo}: {ls_metrica} {lf_cand:.3f} abaixo do "
                                 f"atual {lf_atual:.3f} (-{fcriterio.tolerancia})")
 
-        lf_ref = None if fdct_referencia is None else fdct_referencia[ls_metrica]
+        lf_ref = None if fdct_referencia is None else fdct_referencia.get(ls_metrica)
 
         if lf_ref is not None and lf_cand < lf_ref - fcriterio.tolerancia:
             llst_motivos.append(f"passo {fi_passo}: {ls_metrica} {lf_cand:.3f} abaixo da "
                                 f"referência {lf_ref:.3f} (-{fcriterio.tolerancia})")
 
-    return llst_motivos
+    return llst_motivos + _confere_freq_bias(fi_passo, fdct_candidato, fcriterio)
+
+# -------------------------------------------------------------------------------------
+def _compara_extrapolacao(fi_passo: int, fs_metrica: str, ff_candidato: float,
+                          fdct_extrapolacao: typing.Optional[dict], fcriterio: SCriterio,
+                          fb_ignora_indefinidos: bool) -> list:
+    """
+    motivo de recusa contra a extrapolação (só com fdct_extrapolacao).
+    """
+    if fdct_extrapolacao is None:
+        return []
+
+    lf_extr = fdct_extrapolacao.get(fs_metrica)
+
+    if lf_extr is None:
+        if fb_ignora_indefinidos:
+            return []
+        return [f"passo {fi_passo}: {fs_metrica} indefinido ({CS_EXTRAPOLACAO})"]
+
+    if ff_candidato <= lf_extr + fcriterio.margem_extrapolacao:
+        return [f"passo {fi_passo}: {fs_metrica} {ff_candidato:.3f} não supera a "
+                f"extrapolação {lf_extr:.3f} (+{fcriterio.margem_extrapolacao})"]
+
+    return []
 
 # -------------------------------------------------------------------------------------
 def julga(fdct_resultados: dict, fs_rotulo: str, fs_rotulo_atual: typing.Optional[str],
@@ -259,12 +372,21 @@ def julga(fdct_resultados: dict, fs_rotulo: str, fs_rotulo_atual: typing.Optiona
     """
     llst_motivos = []
     ldct_metricas = {}
+    lb_com_extrapolacao = fcriterio.exige_extrapolacao and CS_EXTRAPOLACAO in fdct_resultados
+
+    if fcriterio.exige_extrapolacao and not lb_com_extrapolacao and not fb_ignora_indefinidos:
+        llst_motivos.append(f"exige_extrapolacao: o comparacao.json não tem a referência "
+                            f"'{CS_EXTRAPOLACAO}' (untEval --sem-extrapolacao ou sem pySteps)")
 
     for li_passo in fcriterio.passos:
         ldct_cand = metricas_do_passo(fdct_resultados, fs_rotulo, li_passo, fcriterio)
         ldct_pers = metricas_do_passo(fdct_resultados, CS_PERSISTENCIA, li_passo, fcriterio)
         ldct_atual = None
         ldct_ref = None
+        ldct_extr = None
+
+        if lb_com_extrapolacao:
+            ldct_extr = metricas_do_passo(fdct_resultados, CS_EXTRAPOLACAO, li_passo, fcriterio)
 
         if fs_rotulo_atual is not None:
             ldct_atual = metricas_do_passo(fdct_resultados, fs_rotulo_atual, li_passo, fcriterio)
@@ -276,8 +398,11 @@ def julga(fdct_resultados: dict, fs_rotulo: str, fs_rotulo_atual: typing.Optiona
         ldct_metricas[str(li_passo)] = {"candidato": ldct_cand, "atual": ldct_atual,
                                         "referencia": ldct_ref, CS_PERSISTENCIA: ldct_pers}
 
+        if ldct_extr is not None:
+            ldct_metricas[str(li_passo)][CS_EXTRAPOLACAO] = ldct_extr
+
         llst_motivos += _compara_passo(li_passo, ldct_cand, ldct_atual, ldct_pers, fcriterio,
-                                       fb_ignora_indefinidos, ldct_ref)
+                                       fb_ignora_indefinidos, ldct_ref, ldct_extr)
 
     return SJulgamento(not llst_motivos, llst_motivos, ldct_metricas)
 
@@ -323,6 +448,61 @@ def julga_significancia(fdct_comparacao: dict, fs_rotulo: str,
                     f"{100 * fcriterio.nivel_confianca:.0f}% da diferença para a "
                     f"persistência [{lf_lo:+.3f}, {lf_hi:+.3f}] não fica acima de "
                     f"{fcriterio.margem_persistencia} (p={ldct_dif['p_melhor']:.2f})")
+
+    return llst_motivos, ldct_intervalos
+
+# -------------------------------------------------------------------------------------
+def julga_nao_inferioridade(fdct_comparacao: dict, fs_rotulo: str, flst_outros: list,
+                            fcriterio: SCriterio) -> tuple:
+    """
+    passo 3, com [promocao] significancia e nao_inferioridade: em cada passo, o limite
+    inferior do IC do bootstrap pareado da diferença candidato - outro (o atual e a
+    referência), em CSI e FSS do limiar principal, precisa ficar >= -tolerancia. Sem
+    isso, "candidato >= atual - tolerancia" é decidido pelo ruído da amostra (2026-11:
+    16 blocos, IC90 do CSI30 da persistência de 0,19 a 0,33 contra uma tolerância de
+    0,01).
+
+    :param flst_outros: rótulos do atual e da referência (None e repetidos ignorados)
+
+    :returns: (motivos de recusa, passo -> {"dif_<outro>": {"csi"|"fss": {"ic",
+              "p_melhor"}}})
+    """
+    llst_outros = [ls for ls in dict.fromkeys(flst_outros) if ls is not None]
+    ldct_somas = fdct_comparacao.get("somas_por_bloco") or {}
+
+    if not llst_outros:
+        return [], {}
+
+    if len(ldct_somas) < fcriterio.min_blocos:
+        return [f"não-inferioridade: {len(ldct_somas)} bloco(s) em somas_por_bloco, o "
+                f"portão exige {fcriterio.min_blocos}"], {}
+
+    lnp_pesos = ub.pesos_reamostrados(len(ldct_somas), fcriterio.reamostras, fcriterio.semente)
+    ldct_metricas = {"csi": ("csi", fcriterio.limiar_dbz, None),
+                     "fss": ("fss", fcriterio.limiar_dbz, fcriterio.escala_fss_km)}
+
+    llst_motivos = []
+    ldct_intervalos = {}
+
+    for li_passo in fcriterio.passos:
+        for ls_outro in llst_outros:
+            for ls_metrica, lt_metrica in ldct_metricas.items():
+                ldct_dif = ub.compara(ldct_somas, fs_rotulo, ls_outro, str(li_passo),
+                                      lt_metrica, lnp_pesos, fcriterio.nivel_confianca)
+                ldct_intervalos.setdefault(str(li_passo), {}).setdefault(
+                    f"dif_{ls_outro}", {})[ls_metrica] = ldct_dif
+
+                if ldct_dif["ic"] is None:
+                    continue
+
+                lf_lo, lf_hi = ldct_dif["ic"]
+
+                if lf_lo < -fcriterio.tolerancia:
+                    llst_motivos.append(
+                        f"passo {li_passo}: {ls_metrica}: não-inferioridade a {ls_outro} "
+                        f"não demonstrada -- IC {100 * fcriterio.nivel_confianca:.0f}% da "
+                        f"diferença [{lf_lo:+.3f}, {lf_hi:+.3f}] desce abaixo de "
+                        f"-{fcriterio.tolerancia} (p={ldct_dif['p_melhor']:.2f})")
 
     return llst_motivos, ldct_intervalos
 
@@ -514,8 +694,11 @@ def supera_referencia(fdct_metricas: dict) -> bool:
         if ldct_ref is None:
             continue
 
-        for ls_metrica in ("csi", "fss"):
-            lf_cand = ldct_passo["candidato"][ls_metrica]
+        for ls_metrica in ldct_ref:
+            if ls_metrica.startswith("freq_bias"):
+                continue
+
+            lf_cand = ldct_passo["candidato"].get(ls_metrica)
             lf_ref = ldct_ref[ls_metrica]
 
             if lf_cand is None or lf_ref is None or lf_cand < lf_ref:
@@ -671,6 +854,16 @@ def _julga_avaliacao(fargs: argparse.Namespace, fpth_candidato: pathlib.Path,
                                                             lcriterio)
         for ls_passo, ldct in ldct_intervalos.items():
             ljulgamento.metricas.setdefault(ls_passo, {})["dif_persistencia"] = ldct
+
+        ljulgamento = ljulgamento._replace(aprovado=ljulgamento.aprovado and not llst_motivos,
+                                           motivos=ljulgamento.motivos + llst_motivos)
+
+    if lcriterio.significancia and lcriterio.nao_inferioridade:
+        llst_motivos, ldct_intervalos = julga_nao_inferioridade(
+            ldct_comparacao, ls_rotulo, [ls_rotulo_atual, ls_rotulo_ref], lcriterio)
+
+        for ls_passo, ldct in ldct_intervalos.items():
+            ljulgamento.metricas.setdefault(ls_passo, {}).update(ldct)
 
         ljulgamento = ljulgamento._replace(aprovado=ljulgamento.aprovado and not llst_motivos,
                                            motivos=ljulgamento.motivos + llst_motivos)

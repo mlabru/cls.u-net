@@ -68,8 +68,10 @@ import pathlib
 import sys
 import typing
 
+# nowcast comum (pacote cls_common, repo cls.common, via CLS_PYLIB)
+import cls_common.nowcast.nwc_catalog as oc
+
 # model
-import work.unt_catalog as oc
 import work.unt_config as uc
 import work.unt_dataset as uds
 import work.unt_device as ue
@@ -102,7 +104,7 @@ def arg_parse(flst_argv: typing.Optional[list]=None) -> argparse.Namespace:
                          help="backend a treinar")
     lparser.add_argument("--janelas", type=str, required=True,
                          help="manifesto de janelas (.csv do untJanelas)")
-    lparser.add_argument("--cappi-dir", type=str, default=oc.diretorio_cappi_padrao(),
+    lparser.add_argument("--cappi-dir", type=str, default=oc.diretorio_cappi_padrao("UNT"),
                          help="diretório dos CAPPI (.npy)")
     lparser.add_argument("--modelos-dir", type=str, default=um.diretorio_modelos_padrao(),
                          help="raiz dos checkpoints (<dir>/<backend>/)")

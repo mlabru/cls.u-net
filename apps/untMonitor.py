@@ -58,7 +58,7 @@ import work.unt_config as uc
 CS_SUFIXO_VERIFY = "_verify.jsonl"
 CS_SUFIXO_MONITOR = "_monitor.json"
 
-# rótulo da persistência nas linhas do verify (unt_verify.verifica_previsoes)
+# rótulo da persistência nas linhas do verify (nwc_verify.verifica_previsoes)
 CS_PERSISTENCIA = "persistencia"
 
 # códigos de saída

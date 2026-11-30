@@ -21,6 +21,12 @@ seções:
 sem config.ini (ou sem uma seção/opção), valem os defaults abaixo -- os testes e o
 --help funcionam sem arquivo. Precedência: CLI > config.ini > default.
 
+2026.nov  mlabru  [promocao] escala_fss_km 20 -> 21 (FSS de cls_common.nowcast.nwc_verify,
+                  janelas ímpares 1/5/11/21 km, comum com o 25.oflow)
+2026.nov  mlabru  [promocao] nao_inferioridade, limiares_extras_dbz, faixa_freq_bias,
+                  exige_extrapolacao, margem_extrapolacao; [treino] augment_rotacoes;
+                  [rainnet] modo
+2026.nov  mlabru  [rainnet]/[smaat] canal_mascara (máscara de cobertura como canal)
 2026.nov  mlabru  [smaat] regressao (linear = artigo, log = como o rainnet)
 2026.out  mlabru  [treino] passos_colapso, tentativas_colapso
 2026.out  mlabru  [treino] media_metrica, limites_peso_dbz, peso_dbz (perda de regressão
@@ -80,6 +86,9 @@ MDCT_DEFAULTS = {
         "semente": "42",
         "amp": "true",
         "augment": "true",
+        # com augment: rotações de 90° e espelho leste-oeste (true), ou só o espelho
+        # norte-sul (false), que preserva a componente zonal do deslocamento
+        "augment_rotacoes": "true",
         # recorte aceito se ao menos esta fração de pixels tem eco (>= 10 dBZ)
         "min_eco_recorte": "0.01",
         # tentativas de achar um recorte com eco antes de aceitar qualquer um
@@ -135,6 +144,10 @@ MDCT_DEFAULTS = {
     },
     "rainnet": {
         "lr": "3e-4",
+        # recursivo (t+1 realimentado, artigo) ou direto (num_alvos saídas numa passada)
+        "modo": "recursivo",
+        # máscara de cobertura do último quadro como canal extra (fora do artigo)
+        "canal_mascara": "false",
     },
     "smaat": {
         "lr": "1e-3",
@@ -145,14 +158,16 @@ MDCT_DEFAULTS = {
         # linear: R / escala_mm_h com MSE (artigo); log: log(R + 0.01) com log-cosh,
         # como o rainnet
         "regressao": "linear",
+        # máscara de cobertura do último quadro como canal extra (fora do artigo)
+        "canal_mascara": "false",
     },
     "promocao": {
         # passos (1 = +10 min) em que o candidato é julgado
         "passos": "3,6",
         # limiar (dBZ) do CSI e do FSS, e escala do FSS (km); precisam existir no
-        # comparacao.json (unt_verify.CT_LIMIARES_DBZ / CT_ESCALAS_FSS_KM)
+        # comparacao.json (nwc_verify.CT_LIMIARES_DBZ / CT_ESCALAS_FSS_KM)
         "limiar_dbz": "30",
-        "escala_fss_km": "20",
+        "escala_fss_km": "21",
         # quanto o candidato pode ficar ABAIXO do atual (CSI/FSS absolutos)
         "tolerancia": "0.01",
         # quanto o candidato precisa ficar ACIMA da persistência
@@ -168,6 +183,18 @@ MDCT_DEFAULTS = {
         # min_blocos blocos (com poucos blocos o intervalo não significa nada)
         "significancia": "false",
         "min_blocos": "5",
+        # com significancia: o IC da diferença candidato - atual (e - referência) não pode
+        # descer abaixo de -tolerancia (não-inferioridade demonstrada, não só a média)
+        "nao_inferioridade": "false",
+        # limiares (dBZ) julgados além de limiar_dbz, com a mesma tolerância e margens
+        # (precisam existir no comparacao.json, ex.: 36); vazio = só o principal
+        "limiares_extras_dbz": "",
+        # faixa aceita do frequency bias do candidato em cada limiar julgado ("0.5, 1.5");
+        # vazio = sem a faixa
+        "faixa_freq_bias": "",
+        # o candidato precisa superar também a extrapolação (optical flow do untEval)
+        "exige_extrapolacao": "false",
+        "margem_extrapolacao": "0.0",
     },
     "avaliacao": {
         # bootstrap por bloco do split (untEval, e o untPromove com significancia)

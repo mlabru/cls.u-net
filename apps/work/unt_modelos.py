@@ -25,6 +25,9 @@ referencia.pt, o melhor já promovido (o portão não deixa o atual cair abaixo 
 escopo: os pares radar/alcance do manifesto de treino. O untMain só roda um backend num
 par coberto pelo escopo do seu atual.pt (lido do .json ao lado, sem carregar os pesos).
 
+2026.nov  mlabru  [rainnet] modo (recursivo = artigo, direto = num_alvos saídas);
+                  augment_rotacoes; modo lead só no pytorch
+2026.nov  mlabru  hparam canal_mascara (rainnet/smaat): +1 canal de entrada
 2026.nov  mlabru  link referencia.pt (caminho_checkpoint_referencia)
 2026.nov  mlabru  hparam regressao do smaat (linear = artigo, log = log(R + 0.01) com
                   log-cosh, como o rainnet); regressao()
@@ -153,7 +156,8 @@ def hiperparametros(fconfig: uc.SConfig, fs_backend: str, fi_num_entradas: int,
     for ls_opcao, ltipo in (("device", str), ("epocas", int), ("batch", int), ("lr", float),
                             ("paciencia", int), ("recorte_px", int), ("largura_base", int),
                             ("workers", int), ("semente", int), ("amp", bool),
-                            ("augment", bool), ("min_eco_recorte", float),
+                            ("augment", bool), ("augment_rotacoes", bool),
+                            ("min_eco_recorte", float),
                             ("tentativas_recorte", int), ("amostras_por_epoca", int),
                             ("selecao", str), ("val_cada", int), ("max_janelas_val", int),
                             ("min_pixels_evento_val", int), ("clip_grad", float),
@@ -182,9 +186,11 @@ def hiperparametros(fconfig: uc.SConfig, fs_backend: str, fi_num_entradas: int,
         ldct["reduction_ratio"] = fconfig.inteiro("smaat", "reduction_ratio")
         ldct["modo"] = fconfig.texto("smaat", "modo")
         ldct["regressao"] = fconfig.texto("smaat", "regressao")
+        ldct["canal_mascara"] = fconfig.booleano("smaat", "canal_mascara")
 
     else:
-        ldct["modo"] = CS_MODO_RECURSIVO
+        ldct["modo"] = fconfig.texto("rainnet", "modo")
+        ldct["canal_mascara"] = fconfig.booleano("rainnet", "canal_mascara")
 
     for ls_chave, lx_valor in (fdct_sobrescritos or {}).items():
         if lx_valor is not None:
@@ -214,6 +220,12 @@ def _valida(fdct_hparams: dict) -> None:
     """
     if fdct_hparams["modo"] not in (CS_MODO_RECURSIVO, CS_MODO_DIRETO, CS_MODO_LEAD):
         raise ValueError(f"modo inválido: {fdct_hparams['modo']}")
+
+    # lead é só do pytorch (one-hot do lead na entrada); o pytorch só tem o lead
+    if ("pytorch" == fdct_hparams["backend"]) != (CS_MODO_LEAD == fdct_hparams["modo"]):
+        raise ValueError(f"modo {fdct_hparams['modo']} inválido para o "
+                         f"{fdct_hparams['backend']} ({CS_MODO_RECURSIVO} ou "
+                         f"{CS_MODO_DIRETO}; {CS_MODO_LEAD} só no pytorch)")
 
     if fdct_hparams.get("regressao", CS_REGRESSAO_LINEAR) not in (CS_REGRESSAO_LINEAR,
                                                                  CS_REGRESSAO_LOG):
@@ -308,15 +320,19 @@ def regressao(fdct_hparams: dict) -> typing.Optional[str]:
 def transformacao_padrao(fdct_hparams: dict):
     """
     a transformação de dados do backend (unt_dados), a partir dos hiperparâmetros. O
-    smaat com regressao = log usa a do rainnet (log(R + 0.01)).
+    smaat com regressao = log usa a do rainnet (log(R + 0.01)); canal_mascara vale nas
+    duas.
     """
     ls_backend = fdct_hparams["backend"]
 
+    # hparams sem a chave (checkpoints antes de 2026.nov): sem o canal
+    lb_canal_mascara = bool(fdct_hparams.get("canal_mascara", False))
+
     if CS_REGRESSAO_LOG == regressao(fdct_hparams):
-        return ud.TransformacaoRainNet()
+        return ud.TransformacaoRainNet(fb_canal_mascara=lb_canal_mascara)
 
     if "smaat" == ls_backend:
-        return ud.TransformacaoSmaat()
+        return ud.TransformacaoSmaat(fb_canal_mascara=lb_canal_mascara)
 
     return ud.TransformacaoPytorch(fdct_hparams["bins_dbz"])
 
@@ -333,11 +349,18 @@ def constroi_rede(fdct_hparams: dict) -> nn.Module:
     li_entradas = fdct_hparams["num_entradas"]
     li_largura = fdct_hparams["largura_base"]
 
+    # rainnet/smaat com canal_mascara: os quadros + a máscara de cobertura
+    if fdct_hparams.get("canal_mascara"):
+        li_entradas += 1
+
+    # direto: os num_alvos passos numa passada; recursivo: t+1
+    li_saidas = fdct_hparams["num_alvos"] if CS_MODO_DIRETO == fdct_hparams["modo"] else 1
+
     if "rainnet" == ls_backend:
-        return RainNet(fi_canais_entrada=li_entradas, fi_largura_base=li_largura)
+        return RainNet(fi_canais_entrada=li_entradas, fi_largura_base=li_largura,
+                       fi_n_saidas=li_saidas)
 
     if "smaat" == ls_backend:
-        li_saidas = fdct_hparams["num_alvos"] if CS_MODO_DIRETO == fdct_hparams["modo"] else 1
 
         return SmaAt_UNet(n_channels=li_entradas, n_classes=li_saidas,
                           kernels_per_layer=fdct_hparams["kernels_per_layer"],

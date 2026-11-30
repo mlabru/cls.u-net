@@ -24,6 +24,7 @@ como na agregação do conjunto todo.
 
 métricas: ("csi", limiar, None) ou ("fss", limiar, escala).
 
+2026.nov  mlabru  resume(): diferença para mais de uma referência (ft_outras_referencias)
 2026.out  mlabru  initial version (Linux/Python)
 """
 # < imports >----------------------------------------------------------------------------
@@ -181,9 +182,12 @@ def _grava_em(fdct_destino: dict, ft_metrica: tuple, fx_valor) -> None:
 
 # -------------------------------------------------------------------------------------
 def resume(fdct_somas_por_bloco: dict, fi_reamostras: int, ff_nivel: float,
-           fi_semente: int, fs_referencia: str=CS_PERSISTENCIA) -> dict:
+           fi_semente: int, fs_referencia: str=CS_PERSISTENCIA,
+           ft_outras_referencias: tuple=()) -> dict:
     """
-    intervalos de cada rótulo, passo e métrica, e da diferença para a referência.
+    intervalos de cada rótulo, passo e métrica, e da diferença para cada referência
+    (fs_referencia e ft_outras_referencias, ex.: a extrapolação). Uma referência não é
+    comparada consigo mesma, mas é com as outras (extrapolação - persistência).
 
     :returns: {"blocos", "reamostras", "nivel", "semente", "resultados": {rótulo: {passo:
               {"ic": {"csi": {lim: [lo, hi]}, "fss": {lim: {esc: [lo, hi]}}},
@@ -206,6 +210,9 @@ def resume(fdct_somas_por_bloco: dict, fi_reamostras: int, ff_nivel: float,
         for ldct_passos in ldct_rotulos.values():
             lset_passos.update(ldct_passos)
 
+    ltpl_referencias = (fs_referencia,) + tuple(ft_outras_referencias)
+    llst_presentes = [ls for ls in ltpl_referencias if ls in lset_rotulos]
+
     for ls_rotulo in sorted(lset_rotulos):
         for ls_passo in sorted(lset_passos, key=int):
             ldct_passo = {"ic": {}}
@@ -215,9 +222,12 @@ def resume(fdct_somas_por_bloco: dict, fi_reamostras: int, ff_nivel: float,
                                            lt_metrica, lnp_pesos)
                 _grava_em(ldct_passo["ic"], lt_metrica, intervalo(lnp_valores, ff_nivel))
 
-                if ls_rotulo != fs_referencia and fs_referencia in lset_rotulos:
-                    _grava_em(ldct_passo.setdefault(f"dif_{fs_referencia}", {}), lt_metrica,
-                              compara(fdct_somas_por_bloco, ls_rotulo, fs_referencia,
+                for ls_ref in llst_presentes:
+                    if ls_ref == ls_rotulo:
+                        continue
+
+                    _grava_em(ldct_passo.setdefault(f"dif_{ls_ref}", {}), lt_metrica,
+                              compara(fdct_somas_por_bloco, ls_rotulo, ls_ref,
                                       ls_passo, lt_metrica, lnp_pesos, ff_nivel))
 
             ldct_resumo["resultados"].setdefault(ls_rotulo, {})[ls_passo] = ldct_passo

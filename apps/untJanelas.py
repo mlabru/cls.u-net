@@ -35,8 +35,10 @@ import sqlite3
 import sys
 import typing
 
+# nowcast comum (pacote cls_common, repo cls.common, via CLS_PYLIB)
+import cls_common.nowcast.nwc_catalog as oc
+
 # model
-import work.unt_catalog as oc
 import work.unt_config as uc
 import work.unt_janelas as uj
 
@@ -71,9 +73,9 @@ def arg_parse(flst_argv: typing.Optional[list]=None) -> argparse.Namespace:
                          help="alcance em km (ex: 250); se omitido, todos")
     lparser.add_argument("--preset", type=str, default=None,
                          help="preset do CAPPI; se omitido, o ativo de cada alcance")
-    lparser.add_argument("--catalog", type=str, default=oc.caminho_catalogo_padrao(),
+    lparser.add_argument("--catalog", type=str, default=oc.caminho_catalogo_padrao("UNT"),
                          help="caminho do catálogo SQLite")
-    lparser.add_argument("--cappi-dir", type=str, default=oc.diretorio_cappi_padrao(),
+    lparser.add_argument("--cappi-dir", type=str, default=oc.diretorio_cappi_padrao("UNT"),
                          help="diretório dos CAPPI (.npy)")
     lparser.add_argument("-o", "--saida", type=str, default=CS_MANIFESTO_PADRAO,
                          help="manifesto (.csv; os parâmetros vão no .json ao lado)")

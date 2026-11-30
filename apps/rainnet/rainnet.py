@@ -6,7 +6,9 @@ de rainnet_keras.py (hydrogo/rainnet, MIT, commit 7ce02d8; ver LEIA-ME.md).
 diferenças em relação ao original, todas marcadas [25.u-net]:
   - layout canais-primeiro do PyTorch: entrada (B, C, H, W) em vez de (B, H, W, C);
   - largura_base (64 = artigo) para redes estreitas no treino em CPU;
-  - n_saidas (1 = artigo) para o modo direto opcional.
+  - n_saidas (1 = artigo) para o modo direto opcional; com n_saidas > 1 a última conv
+    3x3 tem 2 * n_saidas canais (o artigo tem 2 para 1 saída; 2 canais para 6 passos
+    seriam um gargalo). Com n_saidas = 1 é idêntica ao artigo.
 
 H e W precisam ser múltiplos de 16 (quatro max-poolings 2x2); o chamador faz o padding.
 """
@@ -73,8 +75,10 @@ class RainNet(nn.Module):
         self.conv8 = _DuplaConv(l3 + l2, l2)
         self.conv9 = _DuplaConv(l2 + l1, l1)
 
-        self.conv9_extra = _conv3x3(l1, 2)
-        self.saida = nn.Conv2d(2, fi_n_saidas, kernel_size=1)
+        # [25.u-net] 2 canais por saída (artigo: 2, com 1 saída)
+        li_canais_extra = 2 * max(1, fi_n_saidas)
+        self.conv9_extra = _conv3x3(l1, li_canais_extra)
+        self.saida = nn.Conv2d(li_canais_extra, fi_n_saidas, kernel_size=1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         conv1s = self.conv1(x)

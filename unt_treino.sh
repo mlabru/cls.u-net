@@ -13,8 +13,9 @@
 #   2. untTrain.py de cada backend de UNT_TREINO_BACKENDS -> candidatos
 #      (o atual.pt não muda);
 #   3. untEval.py no conjunto de teste: candidatos ao lado dos atuais, das
-#      referencia.pt que não são o próprio atual (<backend>_referencia) e da
-#      persistência;
+#      referencia.pt que não são o próprio atual (<backend>_referencia), da
+#      persistência e da extrapolação por optical flow (pySteps; ~3 s por janela
+#      600x600 em CPU, sem paralelismo);
 #   4. untPromove.py de cada candidato (portão [promocao] do config.ini), com
 #      [warn] quando o critério falha em algum par radar/alcance (alertas_por_par
 #      do promocoes.jsonl), mesmo com o candidato promovido pelo agregado;

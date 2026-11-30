@@ -334,7 +334,7 @@ def monta_janelas(flst_produtos: list, fs_radar: str, fi_alcance: int, fs_preset
 # -------------------------------------------------------------------------------------
 def produtos_de_linhas(flst_linhas: list) -> list:
     """
-    converte as linhas de unt_catalog.lista_produtos_prontos em SProduto.
+    converte as linhas de nwc_catalog.lista_produtos_prontos em SProduto.
     """
     llst_produtos = []
 

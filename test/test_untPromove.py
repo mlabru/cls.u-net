@@ -10,6 +10,8 @@ sha256, conjunto, atual desatualizado), dos alertas por par radar/alcance e das
 trocas atual/anterior, com checkpoints falsos (bytes + .json) e comparacao.json
 sintéticos
 
+2026.nov  mlabru  limiares extras, faixa de frequency bias, extrapolação e
+                  não-inferioridade no portão
 2026.nov  mlabru  referencia.pt (melhor já promovido) no portão
 2026.out  mlabru  significância (bootstrap de somas_por_bloco)
 2026.out  mlabru  alertas por par (resultados_por_par)
@@ -43,7 +45,7 @@ def _criterio(**fdct):
 
 
 def _passo(ff_csi, ff_fss):
-    return {"limiares": {"30": {"csi": ff_csi}}, "fss": {"30": {"20": ff_fss}}}
+    return {"limiares": {"30": {"csi": ff_csi}}, "fss": {"30": {"21": ff_fss}}}
 
 
 def _resultados(fdct_por_rotulo):
@@ -79,7 +81,7 @@ def _comparacao(fpth_dir, fdct_resultados, fdct_desempenho, fs_split="teste",
 def test_criterio_padrao():
     lcrit = np_.criterio_do_config(uc.carrega())
     assert (3, 6) == lcrit.passos
-    assert "30" == lcrit.limiar_dbz and "20" == lcrit.escala_fss_km
+    assert "30" == lcrit.limiar_dbz and "21" == lcrit.escala_fss_km
     assert "teste" == lcrit.split
 
 
@@ -285,7 +287,7 @@ def _somas_bloco(fi_hits, fi_erros, ff_erro_fss):
     # CSI = hits / (hits + erros); FSS = 1 - erro (referência 1)
     return {"janelas": 10,
             "limiares": {"30": {"hits": fi_hits, "misses": fi_erros, "false_alarms": 0}},
-            "fss_somas": {"30": {"20": {"erro": ff_erro_fss, "referencia": 1.0}}}}
+            "fss_somas": {"30": {"21": {"erro": ff_erro_fss, "referencia": 1.0}}}}
 
 
 def _somas_por_bloco(flst_candidato, flst_persistencia):
@@ -481,5 +483,135 @@ def test_reverte_nao_mexe_na_referencia(tmp_path):
     assert 0 == np_.main(["-b", "smaat", "--reverte", "--modelos-dir", str(lpth_m)])
     assert "smaat_1.pt" == um.caminho_checkpoint_atual(str(lpth_m), "smaat").resolve().name
     assert "smaat_2.pt" == _referencia(lpth_m, "smaat")
+
+# < limiares extras, frequency bias, extrapolação, não-inferioridade >------------------
+
+def _passo_completo(ff_csi30, ff_fss30, ff_csi36, ff_fss36, ff_bias30=1.0, ff_bias36=1.0):
+    return {"limiares": {"30": {"csi": ff_csi30, "freq_bias": ff_bias30},
+                         "36": {"csi": ff_csi36, "freq_bias": ff_bias36}},
+            "fss": {"30": {"21": ff_fss30}, "36": {"21": ff_fss36}}}
+
+
+def _resultados_completos(fdct_por_rotulo):
+    return {ls: {"3": _passo_completo(*lt), "6": _passo_completo(*lt)}
+            for ls, lt in fdct_por_rotulo.items()}
+
+
+def test_criterio_le_extras_e_faixa(tmp_path):
+    (tmp_path / "config.ini").write_text("[promocao]\nlimiares_extras_dbz = 30, 36\n"
+                                         "faixa_freq_bias = 0.5, 1.5\n"
+                                         "exige_extrapolacao = true\n")
+    lcrit = np_.criterio_do_config(uc.carrega())
+
+    # o principal não se repete nos extras
+    assert ("36",) == lcrit.limiares_extras
+    assert (0.5, 1.5) == lcrit.faixa_freq_bias
+    assert lcrit.exige_extrapolacao
+    assert ["csi", "fss", "csi36", "fss36"] == np_.metricas_julgadas(lcrit)
+
+    (tmp_path / "config.ini").write_text("[promocao]\nfaixa_freq_bias = 1.5, 0.5\n")
+    with pytest.raises(ValueError, match="faixa_freq_bias"):
+        np_.criterio_do_config(uc.carrega())
+
+    # padrão: tudo desligado, como antes
+    (tmp_path / "config.ini").unlink()
+    lcrit = np_.criterio_do_config(uc.carrega())
+    assert () == lcrit.limiares_extras and lcrit.faixa_freq_bias is None
+    assert not lcrit.exige_extrapolacao and not lcrit.nao_inferioridade
+
+
+def test_limiar_extra_recusa_quem_perde_os_nucleos():
+    # passa em 30 dBZ, perde da persistência em 36 dBZ
+    ldct = _resultados_completos({"c": (0.5, 0.7, 0.03, 0.19),
+                                  "persistencia": (0.3, 0.5, 0.04, 0.20)})
+
+    assert np_.julga(ldct, "c", None, _criterio()).aprovado
+
+    lj = np_.julga(ldct, "c", None, _criterio(limiares_extras=("36",)))
+    assert not lj.aprovado
+    assert any("csi36" in ls for ls in lj.motivos) and any("fss36" in ls for ls in lj.motivos)
+    assert 0.03 == lj.metricas["3"]["candidato"]["csi36"]
+
+
+def test_faixa_de_frequency_bias():
+    ldct = _resultados_completos({"c": (0.5, 0.7, 0.3, 0.5, 1.1, 0.13),
+                                  "persistencia": (0.3, 0.5, 0.1, 0.3)})
+    lcrit = _criterio(limiares_extras=("36",), faixa_freq_bias=(0.5, 1.5))
+
+    lj = np_.julga(ldct, "c", None, lcrit)
+    assert not lj.aprovado
+    assert all("frequency bias 36 dBZ 0.130" in ls for ls in lj.motivos)
+
+    # só o principal julgado: o 36 não entra na faixa
+    assert np_.julga(ldct, "c", None, _criterio(faixa_freq_bias=(0.5, 1.5))).aprovado
+
+    # bias indefinido (sem evento observado) não é motivo
+    ldct["c"]["3"]["limiares"]["36"]["freq_bias"] = None
+    ldct["c"]["6"]["limiares"]["36"]["freq_bias"] = None
+    assert np_.julga(ldct, "c", None, lcrit).aprovado
+
+
+def test_exige_extrapolacao():
+    lcrit = _criterio(exige_extrapolacao=True)
+    ldct = _resultados({"c": (0.5, 0.7), "persistencia": (0.3, 0.5)})
+
+    # sem a referência no comparacao.json: recusa (mas não nos alertas por par)
+    lj = np_.julga(ldct, "c", None, lcrit)
+    assert not lj.aprovado and "extrapolacao" in lj.motivos[0]
+    assert np_.julga(ldct, "c", None, lcrit, fb_ignora_indefinidos=True).aprovado
+
+    ldct["extrapolacao"] = _resultados({"x": (0.55, 0.65)})["x"]
+    lj = np_.julga(ldct, "c", None, lcrit)
+    assert not lj.aprovado
+    assert all("não supera a extrapolação" in ls and "csi" in ls for ls in lj.motivos)
+    assert 0.55 == lj.metricas["6"]["extrapolacao"]["csi"]
+
+    ldct["extrapolacao"] = _resultados({"x": (0.45, 0.65)})["x"]
+    assert np_.julga(ldct, "c", None, lcrit).aprovado
+    # desligado: a extrapolação nem é olhada
+    ldct["extrapolacao"] = _resultados({"x": (0.9, 0.9)})["x"]
+    assert np_.julga(ldct, "c", None, _criterio()).aprovado
+
+
+def _somas_candidato_atual(flst_candidato, flst_atual):
+    return {str(li): {ls_rotulo: {ls_passo: _somas_bloco(*lt) for ls_passo in ("3", "6")}
+                      for ls_rotulo, lt in (("c", lt_c), ("a", lt_a))}
+            for li, (lt_c, lt_a) in enumerate(zip(flst_candidato, flst_atual))}
+
+
+def test_nao_inferioridade():
+    lcrit = _criterio(significancia=True, nao_inferioridade=True, reamostras=500,
+                      tolerancia=0.01)
+
+    # igual ao atual em todos os blocos: IC [0, 0], não-inferior
+    ldct = _somas_candidato_atual([(5, 5, 0.4)] * 8, [(5, 5, 0.4)] * 8)
+    llst_motivos, ldct_ic = np_.julga_nao_inferioridade({"somas_por_bloco": ldct}, "c",
+                                                        ["a", None, "a"], lcrit)
+    assert [] == llst_motivos
+    assert [0.0, 0.0] == ldct_ic["3"]["dif_a"]["csi"]["ic"]
+
+    # na média quase igual (dentro da tolerância), mas perdendo feio em metade dos blocos:
+    # a não-inferioridade não fica demonstrada
+    ldct = _somas_candidato_atual([(9, 1, 0.1), (1, 9, 0.9)] * 4, [(5, 5, 0.5)] * 8)
+    llst_motivos, _ = np_.julga_nao_inferioridade({"somas_por_bloco": ldct}, "c", ["a"],
+                                                  lcrit)
+    assert any("não-inferioridade a a" in ls for ls in llst_motivos)
+
+    # sem atual nem referência: nada a julgar; poucos blocos: recusa
+    assert ([], {}) == np_.julga_nao_inferioridade({"somas_por_bloco": ldct}, "c", [None],
+                                                   lcrit)
+    llst_motivos, _ = np_.julga_nao_inferioridade({"somas_por_bloco": {}}, "c", ["a"], lcrit)
+    assert 1 == len(llst_motivos) and "bloco" in llst_motivos[0]
+
+
+def test_supera_referencia_considera_limiares_extras():
+    ldct_cand = {"csi": 0.5, "fss": 0.7, "csi36": 0.2, "fss36": 0.3, "freq_bias": 3.0}
+    ldct_ref = {"csi": 0.5, "fss": 0.7, "csi36": 0.25, "fss36": 0.3, "freq_bias": 1.0}
+
+    assert not np_.supera_referencia({"3": {"candidato": ldct_cand, "referencia": ldct_ref}})
+
+    ldct_ref["csi36"] = 0.2
+    # o frequency bias não é "maior = melhor": não entra
+    assert np_.supera_referencia({"3": {"candidato": ldct_cand, "referencia": ldct_ref}})
 
 # < the end >----------------------------------------------------------------------------

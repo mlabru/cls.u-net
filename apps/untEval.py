@@ -5,8 +5,8 @@ Copyright (c) 1995-2026, Instituto de Controle do Espaço Aéreo
 
 untEval
 
-avaliação comparativa dos backends treinados (pytorch, rainnet, smaat) e da
-persistência, sobre as janelas de um conjunto do manifesto (padrão: teste), em todos
+avaliação comparativa dos backends treinados (pytorch, rainnet, smaat), da
+persistência e da extrapolação (optical flow, unt_extrapolacao), sobre as janelas de um conjunto do manifesto (padrão: teste), em todos
 os passos (+10..+60 min), na grade inteira. Responde às questões de pesquisa do
 relatório (seção 6.5): qualidade (CSI, POD, FAR, frequency bias, FSS, MAE) e custo
 computacional (parâmetros, tempo de treino, tempo de inferência, memória).
@@ -20,7 +20,8 @@ agregado é dominado pelos pares com mais eco):
     vai em "fss_media_janelas", só como referência);
   - incerteza: bootstrap pareado dos blocos de tempo do split (unt_bootstrap,
     [avaliacao]); as somas por bloco vão em "somas_por_bloco" e os intervalos, com a
-    diferença de cada backend para a persistência, em "bootstrap";
+    diferença de cada backend para a persistência e para a extrapolação, em
+    "bootstrap";
   - MAE/bias: média ponderada pelo número de pixels com eco.
 
 fluxo de main():
@@ -29,8 +30,11 @@ fluxo de main():
      checkpoints extras de --checkpoint ROTULO=CAMINHO (ex.: o candidato do untTrain,
      avaliado ao lado do atual para o untPromove);
   3. por janela: carrega entradas + alvos, prevê com cada backend (cronometrado) e
-     compara cada passo com o alvo observado (unt_verify.verifica_lead); a
-     persistência repete a última entrada;
+     compara cada passo com o alvo observado (nwc_verify.verifica_lead); a
+     persistência repete a última entrada; a extrapolação (Lucas-Kanade + semi-
+     lagrangiana do pySteps, portada do 25.oflow) desloca a última entrada com o
+     movimento das entradas -- é a referência que o DL precisa vencer (sem pySteps, ou
+     com --sem-extrapolacao, ela é pulada);
   4. grava <saida>/comparacao.json (agregados em "resultados", por par em
      "resultados_por_par", desempenho e parâmetros; com candidatos de um mesmo grupo de
      untTrain --sementes, a variação entre sementes em "sementes": média, desvio,
@@ -45,7 +49,10 @@ $ python untEval.py --janelas data/janelas/janelas.csv [--split teste]
                     [--backends pytorch,rainnet,smaat] [--device auto]
                     [--saida data/avaliacao/<AAAAMMDDhhmmss>] [--max-janelas N]
                     [--checkpoint ROTULO=CAMINHO ...] [--config config.ini]
+                    [--sem-extrapolacao]
 
+2026.nov  mlabru  referência de extrapolação (unt_extrapolacao, Lucas-Kanade do pySteps,
+                  portado do 25.oflow); bootstrap também contra ela; --sem-extrapolacao
 2026.nov  mlabru  "sementes": variação entre os candidatos de um grupo de --sementes
 2026.out  mlabru  bootstrap por bloco (somas_por_bloco, bootstrap); --config
 2026.out  mlabru  FSS agregado pelas somas dos termos (unt_avaliacao)
@@ -76,22 +83,27 @@ import numpy as np
 # pyTorch
 import torch
 
+# nowcast comum (pacote cls_common, repo cls.common, via CLS_PYLIB)
+import cls_common.nowcast.nwc_catalog as oc
+import cls_common.nowcast.nwc_verify as ov
+
 # model
 import work.unt_avaliacao as ua
 import work.unt_bootstrap as ub
-import work.unt_catalog as oc
 import work.unt_config as uc
 import work.unt_dataset as uds
 import work.unt_device as ue
+import work.unt_extrapolacao as ux
 import work.unt_inferencia as ui
 import work.unt_janelas as uj
 import work.unt_modelos as um
-import work.unt_verify as ov
 
 # < constants >--------------------------------------------------------------------------
 
-# nome da referência no relatório
+# nomes das referências no relatório
 CS_PERSISTENCIA = "persistencia"
+CS_EXTRAPOLACAO = "extrapolacao"
+CT_REFERENCIAS = (CS_PERSISTENCIA, CS_EXTRAPOLACAO)
 
 # arquivos de saída
 CS_ARQUIVO_JSON = "comparacao.json"
@@ -122,7 +134,7 @@ def arg_parse(flst_argv: typing.Optional[list]=None) -> argparse.Namespace:
                          help="manifesto de janelas (.csv do untJanelas)")
     lparser.add_argument("--split", type=str, default=uj.CS_SPLIT_TESTE, choices=uj.CT_SPLITS,
                          help="conjunto avaliado")
-    lparser.add_argument("--cappi-dir", type=str, default=oc.diretorio_cappi_padrao(),
+    lparser.add_argument("--cappi-dir", type=str, default=oc.diretorio_cappi_padrao("UNT"),
                          help="diretório dos CAPPI (.npy)")
     lparser.add_argument("--modelos-dir", type=str, default=um.diretorio_modelos_padrao(),
                          help="raiz dos checkpoints (<dir>/<backend>/atual.pt)")
@@ -141,6 +153,8 @@ def arg_parse(flst_argv: typing.Optional[list]=None) -> argparse.Namespace:
     lparser.add_argument("--config", type=str, default=None,
                          help="config.ini ([avaliacao] do bootstrap); padrão ./config.ini "
                               "se existir")
+    lparser.add_argument("--sem-extrapolacao", action="store_true",
+                         help="não avalia a referência de extrapolação (optical flow)")
 
     return lparser.parse_args(flst_argv)
 
@@ -162,12 +176,38 @@ def checkpoints_extras(flst_especificacoes: list) -> dict:
         if not ls_igual or not ls_rotulo or not ls_caminho.strip():
             raise ValueError(f"--checkpoint inválido: {ls_especificacao} (use ROTULO=CAMINHO)")
 
-        if ls_rotulo in ldct or ls_rotulo in um.CT_BACKENDS or CS_PERSISTENCIA == ls_rotulo:
+        if ls_rotulo in ldct or ls_rotulo in um.CT_BACKENDS or ls_rotulo in CT_REFERENCIAS:
             raise ValueError(f"--checkpoint: rótulo repetido ou reservado: {ls_rotulo}")
 
         ldct[ls_rotulo] = ls_caminho.strip()
 
     return ldct
+
+# -------------------------------------------------------------------------------------
+def usa_extrapolacao(fb_sem_extrapolacao: bool) -> bool:
+    """
+    a referência de extrapolação entra na avaliação? Não com --sem-extrapolacao; sem
+    pySteps, também não (com aviso: o portão com exige_extrapolacao vai recusar).
+    """
+    if fb_sem_extrapolacao:
+        M_LOG.info("[=] --sem-extrapolacao: só a persistência como referência.")
+        return False
+
+    if not ux.disponivel():
+        M_LOG.warning("[!] pySteps ausente: a referência de extrapolação não será avaliada.")
+        return False
+
+    return True
+
+# -------------------------------------------------------------------------------------
+def intervalos_relativos(fjanela, fi_intervalo_s: int) -> tuple:
+    """
+    duração de cada intervalo entre as entradas da janela, em passos nominais (a cadência
+    real deriva de 594 a 622 s).
+    """
+    lnp_entradas = np.asarray(fjanela.entradas, dtype=np.float64)
+
+    return tuple((np.diff(lnp_entradas) / float(fi_intervalo_s)).tolist())
 
 # -------------------------------------------------------------------------------------
 def carrega_modelos(fargs: argparse.Namespace) -> dict:
@@ -239,9 +279,10 @@ def bloco_da_janela(fjanela, fi_bloco_s: int) -> str:
 def avalia_janela(fs_cappi_dir: str, fjanela, fdct_modelos: dict, fdct_acumuladores: dict,
                   fdct_tempos: dict, fdct_acumuladores_par: typing.Optional[dict]=None,
                   fdct_acumuladores_bloco: typing.Optional[dict]=None,
-                  fi_bloco_s: int=uj.CI_SEGUNDOS_POR_DIA) -> None:
+                  fi_bloco_s: int=uj.CI_SEGUNDOS_POR_DIA,
+                  fi_intervalo_s: typing.Optional[int]=None) -> None:
     """
-    passo 3: uma janela, todos os backends e a persistência, todos os passos.
+    passo 3: uma janela, todos os backends e as referências, todos os passos.
 
     :param fdct_acumuladores: rótulo -> passo -> AcumuladorLead do conjunto todo
     :param fdct_acumuladores_par: par -> rótulo -> passo -> AcumuladorLead (None = não
@@ -249,6 +290,7 @@ def avalia_janela(fs_cappi_dir: str, fjanela, fdct_modelos: dict, fdct_acumulado
     :param fdct_acumuladores_bloco: bloco -> rótulo -> passo -> AcumuladorLead (None =
                                     não separa por bloco)
     :param fi_bloco_s: tamanho do bloco (s), o do split do manifesto
+    :param fi_intervalo_s: cadência nominal do manifesto (s); None = sem a extrapolação
     """
     li_num_entradas = len(fjanela.entradas)
 
@@ -258,6 +300,12 @@ def avalia_janela(fs_cappi_dir: str, fjanela, fdct_modelos: dict, fdct_acumulado
     li_num_passos = lnp_alvos.shape[0]
 
     ldct_previsoes = {CS_PERSISTENCIA: np.repeat(lnp_entradas[-1:], li_num_passos, axis=0)}
+
+    if fi_intervalo_s is not None:
+        lf_inicio = time.perf_counter()
+        ldct_previsoes[CS_EXTRAPOLACAO] = ux.preve_dbz(
+            lnp_entradas, li_num_passos, intervalos_relativos(fjanela, fi_intervalo_s))
+        fdct_tempos.setdefault(CS_EXTRAPOLACAO, []).append(time.perf_counter() - lf_inicio)
 
     for ls_backend, lmodelo in fdct_modelos.items():
         lf_inicio = time.perf_counter()
@@ -302,6 +350,21 @@ def desempenho(fdct_modelos: dict, fdct_tempos: dict) -> dict:
             "modo": lmodelo.hparams.get("modo")}
 
     return ldct_desempenho
+
+# -------------------------------------------------------------------------------------
+def desempenho_referencias(fdct_tempos: dict) -> dict:
+    """
+    custo da extrapolação (a persistência não custa nada), à parte do "desempenho" dos
+    checkpoints.
+    """
+    llst_tempos = fdct_tempos.get(CS_EXTRAPOLACAO, [])
+
+    if not llst_tempos:
+        return {}
+
+    return {CS_EXTRAPOLACAO: {"inferencia_ms_media": 1000.0 * float(np.mean(llst_tempos)),
+                              "metodo": "pysteps lucaskanade + semilagrangian",
+                              "limiar_movimento_dbz": ux.CF_LIMIAR_MOVIMENTO_DBZ}}
 
 # -------------------------------------------------------------------------------------
 def memoria_pico() -> dict:
@@ -378,14 +441,14 @@ def _fmt(fx_valor: typing.Optional[float], fs_formato: str=".2f") -> str:
 # -------------------------------------------------------------------------------------
 def loga_resumo(fdct_resultados: dict) -> None:
     """
-    tabela resumida no log: CSI30, FSS30@10 km e MAE por backend e passo.
+    tabela resumida no log: CSI30, FSS30@11 km e MAE por backend e passo.
     """
-    M_LOG.info("[=] backend       passo  CSI20  CSI30  CSI36  FSS30@10  MAE(dBZ)")
+    M_LOG.info("[=] backend       passo  CSI20  CSI30  CSI36  FSS30@11  MAE(dBZ)")
 
     for ls_nome, ldct_por_passo in fdct_resultados.items():
         for ls_passo, ldct in ldct_por_passo.items():
             ldct_lim = ldct["limiares"]
-            lf_fss = ldct["fss"].get("30", {}).get("10")
+            lf_fss = ldct["fss"].get("30", {}).get("11")
 
             M_LOG.info(f"[=] {ls_nome:<13} +{int(ls_passo) * 10:>3}m  "
                        f"{_fmt(ldct_lim.get('20', {}).get('csi')):>5}  "
@@ -398,16 +461,16 @@ def _csi30(fdct_passo: dict) -> typing.Optional[float]:
     return fdct_passo.get("limiares", {}).get("30", {}).get("csi")
 
 # -------------------------------------------------------------------------------------
-def _fss30_10(fdct_passo: dict) -> typing.Optional[float]:
-    return fdct_passo.get("fss", {}).get("30", {}).get("10")
+def _fss30_11(fdct_passo: dict) -> typing.Optional[float]:
+    return fdct_passo.get("fss", {}).get("30", {}).get("11")
 
 # -------------------------------------------------------------------------------------
 def loga_resumo_por_par(fdct_resultados_por_par: dict, fdct_janelas_por_par: dict) -> None:
     """
-    tabela resumida por par no log: CSI30 e FSS30@10 km em +30 e +60 min por backend.
+    tabela resumida por par no log: CSI30 e FSS30@11 km em +30 e +60 min por backend.
     """
     M_LOG.info("[=] par        backend       janelas  CSI30+30m  CSI30+60m  "
-               "FSS30@10+30m  FSS30@10+60m")
+               "FSS30@11+30m  FSS30@11+60m")
 
     for ls_par, ldct_resultados in fdct_resultados_por_par.items():
         for ls_nome, ldct_por_passo in ldct_resultados.items():
@@ -416,7 +479,7 @@ def loga_resumo_por_par(fdct_resultados_por_par: dict, fdct_janelas_por_par: dic
 
             M_LOG.info(f"[=] {ls_par:<10} {ls_nome:<13} {fdct_janelas_por_par[ls_par]:>7}  "
                        f"{_fmt(_csi30(ldct_p3)):>9}  {_fmt(_csi30(ldct_p6)):>9}  "
-                       f"{_fmt(_fss30_10(ldct_p3)):>12}  {_fmt(_fss30_10(ldct_p6)):>12}")
+                       f"{_fmt(_fss30_11(ldct_p3)):>12}  {_fmt(_fss30_11(ldct_p6)):>12}")
 
 # < bootstrap >--------------------------------------------------------------------------
 
@@ -431,7 +494,7 @@ def bootstrap(fdct_somas_por_bloco: dict, fs_config: typing.Optional[str],
                                lconfig.inteiro("avaliacao", "reamostras"),
                                lconfig.real("avaliacao", "nivel_confianca"),
                                lconfig.inteiro("avaliacao", "semente"),
-                               CS_PERSISTENCIA)
+                               CS_PERSISTENCIA, (CS_EXTRAPOLACAO,))
     ldct_bootstrap["bloco_s"] = fi_bloco_s
 
     return ldct_bootstrap
@@ -452,36 +515,38 @@ def _fmt_ic(fdct: typing.Optional[dict]) -> str:
 def loga_bootstrap(fdct_bootstrap: dict, fs_config: typing.Optional[str]) -> None:
     """
     diferença para a persistência (CSI e FSS no limiar/escala do [promocao]) com o
-    intervalo do bootstrap, por backend e passo.
+    intervalo do bootstrap, por backend e passo; o mesmo para a extrapolação.
     """
     lconfig = uc.carrega(fs_config)
     ls_limiar = uc.chave_numerica(lconfig.texto("promocao", "limiar_dbz"))
     ls_escala = uc.chave_numerica(lconfig.texto("promocao", "escala_fss_km"))
-    ls_chave_dif = f"dif_{CS_PERSISTENCIA}"
-
-    M_LOG.info(f"[=] bootstrap: {fdct_bootstrap['blocos']} blocos de "
-               f"{fdct_bootstrap.get('bloco_s')} s, {fdct_bootstrap['reamostras']} "
-               f"reamostragens, IC {100 * fdct_bootstrap['nivel']:.0f}% da diferença para "
-               f"a persistência (p = fração em que o backend é melhor)")
 
     if fdct_bootstrap["blocos"] < lconfig.inteiro("promocao", "min_blocos"):
         M_LOG.warning(f"[!] só {fdct_bootstrap['blocos']} bloco(s): os intervalos do "
                       f"bootstrap não são confiáveis.")
 
-    M_LOG.info(f"[=] backend            passo  {'CSI' + ls_limiar:<31}"
-               f"FSS{ls_limiar}@{ls_escala}km")
-
-    for ls_rotulo, ldct_por_passo in fdct_bootstrap["resultados"].items():
-        if CS_PERSISTENCIA == ls_rotulo:
+    for ls_referencia in CT_REFERENCIAS:
+        if ls_referencia not in fdct_bootstrap["resultados"]:
             continue
 
-        for ls_passo, ldct_passo in ldct_por_passo.items():
-            ldct_dif = ldct_passo.get(ls_chave_dif, {})
-            ldct_csi = ldct_dif.get("csi", {}).get(ls_limiar)
-            ldct_fss = ldct_dif.get("fss", {}).get(ls_limiar, {}).get(ls_escala)
+        M_LOG.info(f"[=] bootstrap: {fdct_bootstrap['blocos']} blocos de "
+                   f"{fdct_bootstrap.get('bloco_s')} s, {fdct_bootstrap['reamostras']} "
+                   f"reamostragens, IC {100 * fdct_bootstrap['nivel']:.0f}% da diferença "
+                   f"para {ls_referencia} (p = fração em que o rótulo é melhor)")
+        M_LOG.info(f"[=] rótulo             passo  {'CSI' + ls_limiar:<31}"
+                   f"FSS{ls_limiar}@{ls_escala}km")
 
-            M_LOG.info(f"[=] {ls_rotulo:<18} {ls_passo:>5}  {_fmt_ic(ldct_csi):<31}"
-                       f"{_fmt_ic(ldct_fss)}")
+        for ls_rotulo, ldct_por_passo in fdct_bootstrap["resultados"].items():
+            if ls_rotulo in CT_REFERENCIAS:
+                continue
+
+            for ls_passo, ldct_passo in ldct_por_passo.items():
+                ldct_dif = ldct_passo.get(f"dif_{ls_referencia}", {})
+                ldct_csi = ldct_dif.get("csi", {}).get(ls_limiar)
+                ldct_fss = ldct_dif.get("fss", {}).get(ls_limiar, {}).get(ls_escala)
+
+                M_LOG.info(f"[=] {ls_rotulo:<18} {ls_passo:>5}  {_fmt_ic(ldct_csi):<31}"
+                           f"{_fmt_ic(ldct_fss)}")
 
 # < variação entre sementes >----------------------------------------------------------
 
@@ -618,7 +683,7 @@ def main(flst_argv: typing.Optional[list]=None) -> int:
         return 1
 
     if not ldct_modelos:
-        M_LOG.warning("[!] nenhum backend treinado: só a persistência será avaliada.")
+        M_LOG.warning("[!] nenhum backend treinado: só as referências serão avaliadas.")
 
     # 3. janelas
     ldct_acumuladores = {}
@@ -626,10 +691,16 @@ def main(flst_argv: typing.Optional[list]=None) -> int:
     ldct_acumuladores_bloco = {}
     ldct_tempos = {}
     li_bloco_s = int(ldct_manifesto.get("bloco_split_s", uj.CI_SEGUNDOS_POR_DIA))
+    li_intervalo_s = None
+
+    if usa_extrapolacao(largs.sem_extrapolacao):
+        li_intervalo_s = int(ldct_manifesto.get("intervalo_s",
+                                                uj.SParametrosJanela().intervalo_s))
 
     for li_indice, ljanela in enumerate(llst_janelas, start=1):
         avalia_janela(largs.cappi_dir, ljanela, ldct_modelos, ldct_acumuladores, ldct_tempos,
-                      ldct_acumuladores_par, ldct_acumuladores_bloco, li_bloco_s)
+                      ldct_acumuladores_par, ldct_acumuladores_bloco, li_bloco_s,
+                      li_intervalo_s)
 
         if 0 == li_indice % 50:
             M_LOG.info(f"[+] {li_indice}/{len(llst_janelas)} janelas avaliadas...")
@@ -665,6 +736,7 @@ def main(flst_argv: typing.Optional[list]=None) -> int:
                        "limiares_dbz": list(ov.CT_LIMIARES_DBZ),
                        "fss_escalas_km": list(ov.CT_ESCALAS_FSS_KM),
                        "desempenho": desempenho(ldct_modelos, ldct_tempos),
+                       "desempenho_referencias": desempenho_referencias(ldct_tempos),
                        "memoria": memoria_pico(),
                        "resultados": ldct_resultados,
                        "resultados_por_par": ldct_resultados_por_par,

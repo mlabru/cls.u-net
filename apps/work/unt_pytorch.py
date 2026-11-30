@@ -23,8 +23,10 @@ import numpy as np
 # pyTorch (sem ele o untMain descarta este backend)
 import torch  # noqa: F401
 
+# nowcast comum (pacote cls_common, repo cls.common, via CLS_PYLIB)
+import cls_common.nowcast.nwc_backend_comum as obc
+
 # model
-import work.unt_backend_comum as obc
 import work.unt_inferencia as ui
 
 # < constants >--------------------------------------------------------------------------
@@ -37,7 +39,7 @@ def gera_nowcast(fnp_refletividade_dbz: np.ndarray, ft_radar: obc.GeometriaRadar
                  fi_num_passos: int=6, fi_passo_minutos: int=10,
                  fs_prefixo_saida: str="nowcast") -> obc.ResultadoNowcast:
     """
-    gera o nowcast (contrato de unt_backend_comum).
+    gera o nowcast (contrato de nwc_backend_comum).
 
     :param fnp_refletividade_dbz: (quadros, linhas, colunas) em dBZ, NaN fora da
                                   cobertura, do mais antigo ao mais novo

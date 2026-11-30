@@ -21,11 +21,16 @@ até tentativas_recorte sorteios procurando um recorte com ao menos min_eco_reco
 pixels com eco (>= 10 dBZ) na última entrada -- sem isso, quase todo recorte seria céu
 limpo. recorte_px = 0 usa a grade inteira com padding até múltiplo de 32.
 
-aumento (treino, augment=true): espelhamentos e rotações de 90°, iguais em x, y e m.
+aumento (treino, augment=true): espelhamentos e rotações de 90°, iguais em x, y e m; com
+augment_rotacoes = false, só o espelho norte-sul (preserva a componente zonal do
+deslocamento, a climatologia de sistemas vindos de oeste).
 
 calcula_pesos_bins(): peso_bins = auto do backend pytorch -- sqrt(f_max / f_classe) nos
 pixels válidos dos alvos de treino (cada quadro lido uma vez), com teto.
 
+2026.nov  mlabru  augment_rotacoes = false: só o espelho norte-sul
+2026.nov  mlabru  sorteio do item por [semente, época, índice] (época do
+                  unt_treino.AmostradorPorEpoca), não por um contador de cada worker
 2026.out  mlabru  recursivo com passos_rollout alvos
 2026.out  mlabru  calcula_pesos_bins (peso_bins = auto)
 2026.out  mlabru  initial version (Linux/Python)
@@ -43,8 +48,10 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+# nowcast comum (pacote cls_common, repo cls.common, via CLS_PYLIB)
+import cls_common.nowcast.nwc_catalog as oc
+
 # model
-import work.unt_catalog as oc
 import work.unt_dados as ud
 import work.unt_modelos as um
 
@@ -129,10 +136,19 @@ def escolhe_recorte(fnp_quadros: np.ndarray, fi_lado: int, fi_num_entradas: int,
     return lt_posicao
 
 # -------------------------------------------------------------------------------------
-def aumenta(flst_arrays: list, frng: np.random.Generator) -> list:
+def aumenta(flst_arrays: list, frng: np.random.Generator, fb_rotacoes: bool=True) -> list:
     """
     o mesmo espelhamento/rotação de 90° em todos os arrays (eixos -2, -1).
+
+    :param fb_rotacoes: False = só o espelho norte-sul (inverte as linhas, eixo -2), com
+                        probabilidade 1/2: a componente leste-oeste do deslocamento fica
     """
+    if not fb_rotacoes:
+        if not bool(frng.integers(0, 2)):
+            return list(flst_arrays)
+
+        return [np.ascontiguousarray(np.flip(lnp, axis=-2)) for lnp in flst_arrays]
+
     li_rotacoes = int(frng.integers(0, 4))
     lb_espelha = bool(frng.integers(0, 2))
 
@@ -214,7 +230,6 @@ class JanelasDataset(Dataset):
         self.num_entradas = fdct_hparams["num_entradas"]
         self.num_alvos = fdct_hparams["num_alvos"]
         self.semente = fdct_hparams.get("semente", 0)
-        self._contador = 0
 
     def __len__(self) -> int:
         if um.CS_MODO_LEAD == self.modo:
@@ -222,17 +237,16 @@ class JanelasDataset(Dataset):
 
         return len(self.janelas)
 
-    def _gerador(self, fi_indice: int) -> typing.Optional[np.random.Generator]:
+    def _gerador(self, fi_epoca: int, fi_indice: int) -> typing.Optional[np.random.Generator]:
         """
-        treino: gerador novo a cada chamada (recortes diferentes por época, mas a
-        sequência é reprodutível pela semente); validação: None (determinístico).
+        treino: gerador de [semente, época, índice] -- recortes diferentes a cada época,
+        iguais com qualquer número de workers e na retomada; validação: None
+        (determinístico).
         """
         if not self.treino:
             return None
 
-        self._contador += 1
-
-        return np.random.default_rng([self.semente, fi_indice, self._contador])
+        return np.random.default_rng([self.semente, fi_epoca, fi_indice])
 
     def _recorta(self, fnp_quadros: np.ndarray, frng) -> np.ndarray:
         """
@@ -255,19 +269,25 @@ class JanelasDataset(Dataset):
 
         return fnp_quadros[:, li_lin:li_lin + li_lado, li_col:li_col + li_lado]
 
-    def __getitem__(self, fi_indice: int) -> dict:
-        if um.CS_MODO_LEAD == self.modo:
-            li_janela, li_lead = divmod(fi_indice, self.num_alvos)
-        else:
-            li_janela, li_lead = fi_indice, 0
+    def __getitem__(self, fx_indice) -> dict:
+        """
+        :param fx_indice: índice, ou (época, índice) do unt_treino.AmostradorPorEpoca
+        """
+        li_epoca, li_indice = fx_indice if isinstance(fx_indice, tuple) else (0, fx_indice)
 
-        lrng = self._gerador(fi_indice)
+        if um.CS_MODO_LEAD == self.modo:
+            li_janela, li_lead = divmod(li_indice, self.num_alvos)
+        else:
+            li_janela, li_lead = li_indice, 0
+
+        lrng = self._gerador(li_epoca, li_indice)
 
         lnp_quadros = carrega_quadros(self.cappi_dir, self.janelas[li_janela])
         lnp_quadros = self._recorta(lnp_quadros, lrng)
 
         if self.treino and self.hparams["augment"] and lrng is not None:
-            lnp_quadros = aumenta([lnp_quadros], lrng)[0]
+            lnp_quadros = aumenta([lnp_quadros], lrng,
+                                  self.hparams.get("augment_rotacoes", True))[0]
 
         lnp_entradas = lnp_quadros[:self.num_entradas]
         lnp_alvos = lnp_quadros[self.num_entradas:]

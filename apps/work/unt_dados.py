@@ -7,7 +7,7 @@ unt_dados
 
 conversões entre os CAPPIs (dBZ) e o que cada rede recebe/devolve. Cada backend mantém
 o pré-processamento do seu artigo; a comparação entre eles é sempre feita em dBZ, na
-saída (unt_verify).
+saída (nwc_verify).
 
   - rainnet: dBZ -> mm/h (Z-R 200/1.6) -> log(R + 0.01)   (Ayzel et al., 2020)
   - smaat:   dBZ -> mm/h -> R / escala_mm_h               (min-max do artigo; a escala
@@ -16,12 +16,18 @@ saída (unt_verify).
              é a classe (bin de intensidade) de cada pixel, para a entropia cruzada.
 
 máscara comum: NaN (o -9999 "fora da cobertura", já convertido por
-unt_catalog.carrega_cappi) é pixel INVÁLIDO -- vira 0 na entrada da rede e fica fora da
-perda e das métricas. O -32 ("coberto, sem eco") é chuva zero.
+nwc_catalog.carrega_cappi) é pixel INVÁLIDO -- vira 0 na entrada da rede e fica fora da
+perda e das métricas. O -32 ("coberto, sem eco") é chuva zero. Nos artigos do rainnet e
+do smaat a entrada não distingue "fora da cobertura" de "sem chuva"; com canal_mascara
+(hparam, padrão desligado) a máscara do último quadro vai como canal extra, depois dos
+quadros, como no pytorch, e a previsão recursiva a mantém no fim da janela
+(avanca_janela).
 
 também aqui: padding refletido até múltiplo de 32 (500 -> 512, 600 -> 608) e o recorte
 de volta, iguais nos três backends.
 
+2026.nov  mlabru  canal_mascara (rainnet/smaat, opcional): a máscara de cobertura do
+                  último quadro como canal extra da entrada; avanca_janela
 2026.out  mlabru  rainnet realimenta limitado à faixa física (faixa_realimentacao_rainnet)
 2026.out  mlabru  initial version (Linux/Python)
 """
@@ -33,8 +39,9 @@ import typing
 # numPy
 import numpy as np
 
-# backends (Z-R)
-import work.unt_backend_comum as obc
+# backends (Z-R) (pacote cls_common, repo cls.common, via CLS_PYLIB)
+import cls_common.nowcast.nwc_backend_comum as obc
+
 
 # < constants >--------------------------------------------------------------------------
 
@@ -72,7 +79,7 @@ def mascara_valida(fnp_dbz: np.ndarray) -> np.ndarray:
 # -------------------------------------------------------------------------------------
 def dbz_para_mm_h(fnp_dbz: np.ndarray) -> np.ndarray:
     """
-    dBZ -> mm/h (Z-R de unt_backend_comum); inválido vira 0.
+    dBZ -> mm/h (Z-R de nwc_backend_comum); inválido vira 0.
     """
     lnp_dbz = np.nan_to_num(fnp_dbz, nan=CF_DBZ_SEM_ECO, neginf=CF_DBZ_SEM_ECO)
 
@@ -104,25 +111,70 @@ def faixa_realimentacao_rainnet(ff_epsilon: float=CF_RAINNET_EPSILON) -> tuple:
 
 # < transformações por backend >---------------------------------------------------------
 
-class TransformacaoRainNet:
+class _TransformacaoRegressao:
     """
-    log(R + 0.01) na entrada e no alvo (regressão).
+    o que rainnet e smaat (regressão, previsão recursiva) têm em comum: a entrada é a
+    conversão de cada quadro (converte()), mais a máscara do último quadro com
+    canal_mascara; o alvo é só a conversão.
     """
-    nome = "rainnet"
+    canal_mascara = False
 
-    def __init__(self, ff_epsilon: float=CF_RAINNET_EPSILON):
-        self.epsilon = ff_epsilon
+    def converte(self, fnp_dbz: np.ndarray) -> np.ndarray:
+        raise NotImplementedError
+
+    def realimenta(self, fnp_saida: np.ndarray) -> np.ndarray:
+        raise NotImplementedError
 
     def entrada(self, fnp_dbz: np.ndarray) -> np.ndarray:
         """
         :param fnp_dbz: (quadros, H, W) em dBZ
 
-        :returns: (quadros, H, W) float32
+        :returns: (quadros [+ 1 máscara], H, W) float32
         """
-        return np.log(dbz_para_mm_h(fnp_dbz) + self.epsilon).astype(np.float32)
+        lnp_dados = self.converte(fnp_dbz)
+
+        if not self.canal_mascara:
+            return lnp_dados
+
+        lnp_valido = mascara_valida(fnp_dbz[-1:]).astype(np.float32)
+
+        return np.concatenate([lnp_dados, lnp_valido]).astype(np.float32)
 
     def alvo(self, fnp_dbz: np.ndarray) -> np.ndarray:
-        return self.entrada(fnp_dbz)
+        return self.converte(fnp_dbz)
+
+    def avanca_janela(self, fnp_janela: np.ndarray, fnp_saida: np.ndarray) -> np.ndarray:
+        """
+        janela da previsão recursiva depois de um passo: descarta o quadro mais antigo e
+        acrescenta a saída realimentada; a máscara (com canal_mascara) fica no fim.
+
+        :param fnp_janela: entrada atual (entrada())
+        :param fnp_saida: saída da rede neste passo (1, H, W)
+        """
+        if not self.canal_mascara:
+            return np.concatenate([fnp_janela[1:], self.realimenta(fnp_saida)])
+
+        return np.concatenate([fnp_janela[1:-1], self.realimenta(fnp_saida),
+                               fnp_janela[-1:]])
+
+# -------------------------------------------------------------------------------------
+class TransformacaoRainNet(_TransformacaoRegressao):
+    """
+    log(R + 0.01) na entrada e no alvo (regressão).
+    """
+    nome = "rainnet"
+
+    def __init__(self, ff_epsilon: float=CF_RAINNET_EPSILON, fb_canal_mascara: bool=False):
+        self.epsilon = ff_epsilon
+        self.canal_mascara = fb_canal_mascara
+
+    def converte(self, fnp_dbz: np.ndarray) -> np.ndarray:
+        """
+        :param fnp_dbz: campo(s) em dBZ
+
+        :returns: log(R + epsilon), float32, mesmo shape
+        """
+        return np.log(dbz_para_mm_h(fnp_dbz) + self.epsilon).astype(np.float32)
 
     def saida_para_dbz(self, fnp_saida: np.ndarray) -> np.ndarray:
         """
@@ -142,23 +194,23 @@ class TransformacaoRainNet:
         return np.clip(fnp_saida, lf_min, lf_max).astype(np.float32)
 
     def como_dict(self) -> dict:
-        return {"nome": self.nome, "epsilon": self.epsilon}
+        return {"nome": self.nome, "epsilon": self.epsilon,
+                "canal_mascara": self.canal_mascara}
 
 # -------------------------------------------------------------------------------------
-class TransformacaoSmaat:
+class TransformacaoSmaat(_TransformacaoRegressao):
     """
     R / escala_mm_h na entrada e no alvo (regressão, perda MSE).
     """
     nome = "smaat"
 
-    def __init__(self, ff_escala_mm_h: float=CF_SMAAT_ESCALA_MM_H):
+    def __init__(self, ff_escala_mm_h: float=CF_SMAAT_ESCALA_MM_H,
+                 fb_canal_mascara: bool=False):
         self.escala_mm_h = ff_escala_mm_h
+        self.canal_mascara = fb_canal_mascara
 
-    def entrada(self, fnp_dbz: np.ndarray) -> np.ndarray:
+    def converte(self, fnp_dbz: np.ndarray) -> np.ndarray:
         return (dbz_para_mm_h(fnp_dbz) / self.escala_mm_h).astype(np.float32)
-
-    def alvo(self, fnp_dbz: np.ndarray) -> np.ndarray:
-        return self.entrada(fnp_dbz)
 
     def saida_para_dbz(self, fnp_saida: np.ndarray) -> np.ndarray:
         return mm_h_para_dbz(fnp_saida.astype(np.float64) * self.escala_mm_h)
@@ -170,7 +222,8 @@ class TransformacaoSmaat:
         return np.maximum(fnp_saida, 0.0).astype(np.float32)
 
     def como_dict(self) -> dict:
-        return {"nome": self.nome, "escala_mm_h": self.escala_mm_h}
+        return {"nome": self.nome, "escala_mm_h": self.escala_mm_h,
+                "canal_mascara": self.canal_mascara}
 
 # -------------------------------------------------------------------------------------
 class TransformacaoPytorch:
@@ -271,11 +324,15 @@ def transformacao_de_dict(fdct: dict):
     """
     ls_nome = fdct["nome"]
 
+    # checkpoints sem "canal_mascara" (antes de 2026.nov): sem o canal
+    lb_canal_mascara = bool(fdct.get("canal_mascara", False))
+
     if "rainnet" == ls_nome:
-        return TransformacaoRainNet(fdct.get("epsilon", CF_RAINNET_EPSILON))
+        return TransformacaoRainNet(fdct.get("epsilon", CF_RAINNET_EPSILON), lb_canal_mascara)
 
     if "smaat" == ls_nome:
-        return TransformacaoSmaat(fdct.get("escala_mm_h", CF_SMAAT_ESCALA_MM_H))
+        return TransformacaoSmaat(fdct.get("escala_mm_h", CF_SMAAT_ESCALA_MM_H),
+                                  lb_canal_mascara)
 
     if "pytorch" == ls_nome:
         return TransformacaoPytorch(fdct["limites_dbz"], fdct.get("saida", "mediana"))

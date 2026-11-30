@@ -21,7 +21,7 @@ import matplotlib
 matplotlib.use("Agg")
 
 # < cache do mapa >-----------------------------------------------------------------------
-# os testes que plotam não podem gravar o cache de feições (apps/unt_mapa.py)
+# os testes que plotam não podem gravar o cache de feições (apps/nwc_mapa.py)
 # no HOME do usuário: aponta para um diretório temporário da sessão
 
 import pathlib
@@ -32,7 +32,7 @@ import pytest
 @pytest.fixture(autouse=True, scope="session")
 def _cache_mapa_temporario(tmp_path_factory):
     lmp = pytest.MonkeyPatch()
-    lmp.setenv("UNT_MAPA_CACHE", str(tmp_path_factory.mktemp("unt_mapa")))
+    lmp.setenv("CLS_MAPA_CACHE", str(tmp_path_factory.mktemp("nwc_mapa")))
     yield
     lmp.undo()
 

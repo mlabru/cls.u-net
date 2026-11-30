@@ -25,7 +25,7 @@ fluxo de main():
   5. com --verify, compara a previsão com o target observado e grava
      <saida>/verify.json (+ FSS). O target só alcança o passo +1 desta previsão;
      com --historico-previsoes, as previsões das passadas anteriores guardadas
-     no histórico (ver unt_historico) são verificadas contra o mesmo target, um
+     no histórico (ver nwc_historico) são verificadas contra o mesmo target, um
      lead por previsão guardada (+2, +3, ... até o horizonte), em "por_lead";
   6. com --historico-previsoes, guarda a previsão desta passada no histórico e
      apaga as que venceram.
@@ -120,18 +120,20 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 # numPy
 import numpy as np
 
+# nowcast comum (pacote cls_common, repo cls.common, via CLS_PYLIB)
+import cls_common.nowcast.nwc_backend_comum as obc
+import cls_common.nowcast.nwc_catalog as oc
+import cls_common.nowcast.nwc_historico as uh
+import cls_common.nowcast.nwc_verify as ov
+
 # model
-import work.unt_backend_comum as obc
-import work.unt_catalog as oc
-import work.unt_historico as uh
 import work.unt_inferencia as ui
 import work.unt_modelos as um
-import work.unt_verify as ov
 
 # < constants >--------------------------------------------------------------------------
 
 # backends de nowcast: nome -> módulo Python. Todo módulo listado aqui
-# expõe gera_nowcast() (ver unt_backend_comum). A ordem é a ordem do log.
+# expõe gera_nowcast() (ver nwc_backend_comum). A ordem é a ordem do log.
 # Ao adicionar um backend, incluí-lo também em UNT_BACKENDS (unt_cfg.sh).
 MDCT_MODULOS_BACKEND = {
     "pytorch": "work.unt_pytorch",
@@ -327,7 +329,7 @@ def arg_parse() -> argparse.Namespace:
     lê os argumentos da linha de comando.
 
     --catalog e --cappi-dir têm como padrão as variáveis de ambiente
-    UNT_CATALOG_DB e UNT_CAPPI_DIR (ver unt_catalog).
+    UNT_CATALOG_DB e UNT_CAPPI_DIR (ver nwc_catalog).
 
     :returns: argumentos lidos
     """
@@ -340,9 +342,9 @@ def arg_parse() -> argparse.Namespace:
                          help="código do site de radar (ex: CGU)")
     lparser.add_argument("-a", "--alcance", type=int, required=True,
                          help="alcance em km (ex: 400)")
-    lparser.add_argument("--catalog", type=str, default=oc.caminho_catalogo_padrao(),
+    lparser.add_argument("--catalog", type=str, default=oc.caminho_catalogo_padrao("UNT"),
                          help="caminho do catálogo SQLite")
-    lparser.add_argument("--cappi-dir", type=str, default=oc.diretorio_cappi_padrao(),
+    lparser.add_argument("--cappi-dir", type=str, default=oc.diretorio_cappi_padrao("UNT"),
                          help="diretório dos CAPPI (.npy)")
     lparser.add_argument("--modelos-dir", type=str, default=um.diretorio_modelos_padrao(),
                          help="raiz dos checkpoints (<dir>/<backend>/atual.pt)")
@@ -680,7 +682,7 @@ def verifica_contra_target(fargs: argparse.Namespace, fdct_sequencia: dict,
 def calcula_lead(fdct_referencia: dict, fi_observado: int) -> typing.Optional[int]:
     """
     qual passo de uma previsão guardada cai no horário do volume observado. O
-    horário tem de bater com o de um passo (± uh.CI_TOLERANCIA_PASSO_SEGUNDOS) e caber
+    horário tem de bater com o de um passo (± uh.CI_TOLERANCIA_LEAD_SEGUNDOS) e caber
     no horizonte da previsão.
 
     :param fdct_referencia: referencia.json da previsão guardada
@@ -698,7 +700,7 @@ def calcula_lead(fdct_referencia: dict, fi_observado: int) -> typing.Optional[in
 
     li_diferenca = abs(fi_observado - (li_referencia + li_passo * li_passo_minutos * 60))
 
-    if li_diferenca > uh.CI_TOLERANCIA_PASSO_SEGUNDOS:
+    if li_diferenca > uh.CI_TOLERANCIA_LEAD_SEGUNDOS:
         M_LOG.info(f"[=] verificação: volume {fi_observado} não coincide com nenhum passo "
                    f"da previsão {li_referencia} (diferença de {li_diferenca} s).")
         return None
@@ -809,7 +811,7 @@ def guarda_no_historico(fargs: argparse.Namespace, fdct_referencia: dict,
         uh.guarda_previsao(lpth_historico, fdct_referencia, ldct_previsoes)
 
         li_removidas = uh.remove_previsoes_vencidas(lpth_historico, fi_observado_mais_novo,
-                                                    uh.CI_TOLERANCIA_PASSO_SEGUNDOS)
+                                                    uh.CI_TOLERANCIA_LEAD_SEGUNDOS)
     except OSError as le_erro:
         M_LOG.warning(f"[!] histórico {lpth_historico}: {le_erro}")
         return

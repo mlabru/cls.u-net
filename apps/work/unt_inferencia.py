@@ -20,6 +20,7 @@ fora da cobertura da ÚLTIMA entrada saem NaN (a rede não tem como prever ali).
 carrega_modelo_atual() guarda o checkpoint carregado por processo (os backends rodam
 um por processo no untMain; o untEval reaproveita o mesmo modelo em todas as janelas).
 
+2026.nov  mlabru  rollout recursivo por transformacao.avanca_janela (canal_mascara)
 2026.out  mlabru  initial version (Linux/Python)
 """
 # < imports >----------------------------------------------------------------------------
@@ -36,8 +37,11 @@ import numpy as np
 # pyTorch
 import torch
 
+# nowcast comum (pacote cls_common, repo cls.common, via CLS_PYLIB)
+import cls_common.nowcast.nwc_backend_comum as obc
+import cls_common.nowcast.nwc_desenho as ode
+
 # model
-import work.unt_backend_comum as obc
 import work.unt_dados as ud
 import work.unt_device as ue
 import work.unt_modelos as um
@@ -125,7 +129,7 @@ def _preve_recursivo(fmodelo: um.SModeloCarregado, fnp_entradas_dbz: np.ndarray,
         lnp_saida = _executa_rede(fmodelo, lnp_janela)[:1]
         llst_passos.append(ltransf.saida_para_dbz(lnp_saida[0]))
 
-        lnp_janela = np.concatenate([lnp_janela[1:], ltransf.realimenta(lnp_saida)])
+        lnp_janela = ltransf.avanca_janela(lnp_janela, lnp_saida)
 
     return np.stack(llst_passos)
 
@@ -231,7 +235,7 @@ def gera_nowcast_do_backend(fs_backend: str, fnp_refletividade_dbz: np.ndarray,
                             ft_radar: obc.GeometriaRadar, fi_num_passos: int,
                             fi_passo_minutos: int, fs_prefixo_saida: str) -> obc.ResultadoNowcast:
     """
-    o gera_nowcast() dos três backends (contrato de unt_backend_comum).
+    o gera_nowcast() dos três backends (contrato de nwc_backend_comum).
 
     o checkpoint vem de $UNT_MODELOS_DIR/<backend>/atual.pt e o device de $UNT_DEVICE
     (padrão auto); o untMain define as duas antes de criar os processos.
@@ -266,8 +270,8 @@ def gera_nowcast_do_backend(fs_backend: str, fnp_refletividade_dbz: np.ndarray,
     lnp_previsao_dbz = preve_dbz(lmodelo, lnp_entradas, fi_num_passos)
     lnp_previsao_mm_h = ud.dbz_para_mm_h(lnp_previsao_dbz)
 
-    obc.salva_frames_da_previsao(lnp_previsao_dbz, ft_radar, ldct_metadados, fs_backend,
-                                 fi_passo_minutos, fs_prefixo_saida)
+    ode.salva_frames_da_previsao(lnp_previsao_dbz, ft_radar, fs_backend, fi_passo_minutos,
+                                 fs_prefixo_saida)
 
     return obc.ResultadoNowcast(lnp_previsao_dbz, lnp_previsao_mm_h, ldct_metadados)
 

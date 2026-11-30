@@ -10,6 +10,10 @@ testes da parte de Deep Learning, todos em CPU com redes minúsculas
 (unt_dataset), perdas mascaradas e treino (unt_treino), previsão nos três
 modos (unt_inferencia) e o contrato gera_nowcast dos backends.
 
+2026.nov  mlabru  rainnet modo direto; RedeICEA sem o pytorch_unet (chaves do state_dict);
+                  augment_rotacoes = false; modo lead só no pytorch
+2026.nov  mlabru  canal_mascara (rainnet/smaat); sorteio do dataset por [semente,
+                  época, índice], igual com 0 ou 2 workers
 2026.nov  mlabru  regressao do smaat (linear/log)
 2026.out  mlabru  verificação de rede colapsada (confere_colapso, passos_colapso)
 2026.out  mlabru  perda ponderada por intensidade (peso_dbz), media_metrica
@@ -35,9 +39,11 @@ import numpy as np
 
 torch = pytest.importorskip("torch")
 
+# nowcast comum (pacote cls_common, repo cls.common, via CLS_PYLIB)
+import cls_common.nowcast.nwc_backend_comum as obc
+
 # model
 import work.unt_avaliacao as ua
-import work.unt_backend_comum as obc
 import work.unt_config as uc
 import work.unt_dados as ud
 import work.unt_dataset as uds
@@ -138,6 +144,68 @@ def test_redes_shapes(fs_backend):
 def test_smaat_modo_direto_tem_6_saidas():
     lrede = um.constroi_rede(_hparams("smaat", modo="direto")).eval()
     assert 6 == lrede(torch.zeros(1, 4, 32, 32)).shape[1]
+
+# -------------------------------------------------------------------------------------
+def test_rainnet_modo_direto(catalogo_sintetico):
+    ldct = _hparams("rainnet", modo="direto")
+    lrede = um.constroi_rede(ldct)
+
+    # 2 canais por saída antes da conv 1x1 (o artigo tem 2 para 1 saída)
+    assert 12 == lrede.conv9_extra.out_channels
+    assert 6 == lrede.eval()(torch.zeros(1, 4, 32, 32)).shape[1]
+
+    lds = uds.JanelasDataset(_janelas(catalogo_sintetico), catalogo_sintetico["cappi_dir"],
+                             ldct, um.transformacao_padrao(ldct), fb_treino=True)
+    ldct_item = lds[0]
+    assert (6, 32, 32) == tuple(ldct_item["y"].shape)
+
+    ldct_lote = {ls: lt[None] for ls, lt in ldct_item.items()}
+    assert torch.isfinite(ut.calcula_perda(lrede.train(), ldct_lote, ldct, None))
+
+    lmodelo = um.SModeloCarregado("rainnet", lrede.eval(), um.transformacao_padrao(ldct),
+                                  ldct, {})
+    lnp_prev = ui.preve_dbz(lmodelo, np.full((4, 40, 40), 20.0, dtype=np.float32), 6)
+    assert (6, 40, 40) == lnp_prev.shape
+
+# -------------------------------------------------------------------------------------
+def test_rainnet_recursivo_e_o_artigo():
+    # n_saidas = 1: a mesma camada do artigo (2 canais), checkpoints antigos carregam
+    assert 2 == um.constroi_rede(_hparams("rainnet")).conv9_extra.out_channels
+
+# -------------------------------------------------------------------------------------
+def test_modo_lead_so_no_pytorch():
+    with pytest.raises(ValueError, match="lead"):
+        _hparams("pytorch", modo="recursivo")
+    with pytest.raises(ValueError, match="lead"):
+        _hparams("rainnet", modo="lead")
+
+# -------------------------------------------------------------------------------------
+def test_rede_icea_mantem_as_chaves_dos_checkpoints_antigos():
+    # os blocos próprios (Sobe/SaidaConv1x1) substituíram Up/OutConv do pytorch_unet:
+    # as chaves precisam ser as mesmas, para que os atual.pt antigos carreguem
+    llst_chaves = list(um.constroi_rede(_hparams("pytorch")).state_dict())
+
+    for li in range(1, 5):
+        for ls_sufixo in ("0.weight", "1.weight", "1.running_mean", "3.weight", "4.bias"):
+            assert f"sobe{li}.conv.double_conv.{ls_sufixo}" in llst_chaves
+    assert "cabecas.refletividade.conv.weight" in llst_chaves
+    assert "cabecas.refletividade.conv.bias" in llst_chaves
+    assert not any("pytorch_unet" in str(type(lmod))
+                   for lmod in um.constroi_rede(_hparams("pytorch")).modules())
+
+# -------------------------------------------------------------------------------------
+def test_aumento_sem_rotacoes_so_espelha_norte_sul():
+    lnp = np.arange(16, dtype=np.float32).reshape(1, 4, 4)
+    llst_vistos = set()
+
+    for li_semente in range(20):
+        (lnp_saida,) = uds.aumenta([lnp], np.random.default_rng(li_semente), fb_rotacoes=False)
+        # cada linha continua igual (oeste -> leste preservado); só a ordem das linhas muda
+        assert all(tuple(lnp_saida[0, li]) in {tuple(lnp[0, lj]) for lj in range(4)}
+                   for li in range(4))
+        llst_vistos.add(lnp_saida.tobytes())
+
+    assert {lnp.tobytes(), lnp[:, ::-1].copy().tobytes()} == llst_vistos
 
 # -------------------------------------------------------------------------------------
 def test_largura_dos_artigos():
@@ -306,6 +374,33 @@ def test_dataset_recursivo_com_rollout_tem_k_alvos(catalogo_sintetico):
                              ldct, um.transformacao_padrao(ldct), fb_treino=True)
     ldct_item = lds[0]
     assert (3, 32, 32) == tuple(ldct_item["y"].shape) == tuple(ldct_item["m"].shape)
+
+# -------------------------------------------------------------------------------------
+# os 2 workers são abertos por fork num processo com threads do torch (como no treino)
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded")
+def test_dataset_sorteio_por_epoca_independe_dos_workers(catalogo_sintetico):
+    """
+    o recorte/aumento sai de [semente, época, índice]: o mesmo lote com 0 ou 2 workers
+    (antes dependia de um contador de cada worker); outra época, outro recorte.
+    """
+    ldct = _hparams("rainnet", batch=4)
+    lds = uds.JanelasDataset(_janelas(catalogo_sintetico), catalogo_sintetico["cappi_dir"],
+                             ldct, um.transformacao_padrao(ldct), fb_treino=True)
+
+    assert torch.equal(lds[(3, 0)]["x"], lds[(3, 0)]["x"])
+    assert any(not torch.equal(lds[(1, li)]["x"], lds[(2, li)]["x"]) for li in range(4))
+    # índice simples (fora do DataLoader) = época 0
+    assert torch.equal(lds[0]["x"], lds[(0, 0)]["x"])
+
+    def _primeiro_lote(fi_workers):
+        torch.manual_seed(7)
+        lcarregador = ut.monta_carregador(lds, dict(ldct, workers=fi_workers),
+                                          torch.device("cpu"), True)
+        assert isinstance(lcarregador.sampler, ut.AmostradorPorEpoca)
+        lcarregador.sampler.epoca = 2
+        return next(iter(lcarregador))["x"]
+
+    assert torch.equal(_primeiro_lote(0), _primeiro_lote(2))
 
 # -------------------------------------------------------------------------------------
 def test_dataset_recorte_procura_eco_e_validacao_deterministica():
@@ -771,7 +866,11 @@ def _modelo_salvo(fpth_dir, fs_backend, **fdct_extra):
 # -------------------------------------------------------------------------------------
 @pytest.mark.parametrize("fs_backend,fdct_extra", [("rainnet", {}), ("smaat", {}),
                                                    ("smaat", {"modo": "direto"}),
-                                                   ("pytorch", {})])
+                                                   ("pytorch", {}),
+                                                   ("rainnet", {"canal_mascara": True}),
+                                                   ("smaat", {"canal_mascara": True}),
+                                                   ("smaat", {"modo": "direto",
+                                                              "canal_mascara": True})])
 def test_preve_dbz_shape_e_nan_fora_da_cobertura(tmp_path, fs_backend, fdct_extra):
     lmodelo = _modelo_salvo(tmp_path, fs_backend, **fdct_extra)
 
@@ -783,6 +882,55 @@ def test_preve_dbz_shape_e_nan_fora_da_cobertura(tmp_path, fs_backend, fdct_extr
     assert (6, 50, 70) == lnp_prev.shape
     assert np.isnan(lnp_prev[:, :5, :5]).all()
     assert np.isfinite(lnp_prev[:, 10:, 10:]).all()
+
+# -------------------------------------------------------------------------------------
+@pytest.mark.parametrize("fs_backend", ["rainnet", "smaat"])
+def test_canal_mascara_entrada_alvo_janela_e_rede(catalogo_sintetico, fs_backend):
+    """
+    canal_mascara: +1 canal (a cobertura do último quadro) na entrada e na rede; o alvo
+    não muda; a janela do rollout (treino e inferência) mantém a máscara no fim.
+    """
+    lnp_dbz = np.full((4, 8, 8), 30.0, dtype=np.float32)
+    lnp_dbz[-1, :2, :] = np.nan
+
+    ldct = _hparams(fs_backend, canal_mascara=True)
+    ltransf = um.transformacao_padrao(ldct)
+    lnp_x = ltransf.entrada(lnp_dbz)
+
+    assert (5, 8, 8) == lnp_x.shape
+    assert (0.0 == lnp_x[-1, :2]).all() and (1.0 == lnp_x[-1, 2:]).all()
+    assert (4, 8, 8) == ltransf.alvo(lnp_dbz).shape
+
+    lnp_saida = np.full((1, 8, 8), 7.0, dtype=np.float32)
+    lnp_janela = ltransf.avanca_janela(lnp_x, lnp_saida)
+    assert (5, 8, 8) == lnp_janela.shape
+    np.testing.assert_array_equal(lnp_x[1:4], lnp_janela[:3])
+    np.testing.assert_array_equal(lnp_x[-1], lnp_janela[-1])
+
+    ltx = ut.avanca_janela(torch.from_numpy(lnp_x)[None], torch.full((1, 1, 8, 8), 7.0), True)
+    np.testing.assert_array_equal(lnp_janela[:3], ltx[0, :3].numpy())
+    np.testing.assert_array_equal(lnp_x[-1], ltx[0, -1].numpy())
+
+    # a transformação gravada no checkpoint guarda o canal; checkpoint antigo, sem ele
+    assert ud.transformacao_de_dict(ltransf.como_dict()).canal_mascara
+    ldct_antigo = {ls: lx for ls, lx in ltransf.como_dict().items() if "canal_mascara" != ls}
+    assert not ud.transformacao_de_dict(ldct_antigo).canal_mascara
+    assert (4, 8, 8) == ud.transformacao_de_dict(ldct_antigo).entrada(lnp_dbz).shape
+
+    # dataset e rede com 5 canais; o rollout de treino roda
+    lds = uds.JanelasDataset(_janelas(catalogo_sintetico), catalogo_sintetico["cappi_dir"],
+                             dict(ldct, passos_rollout=2), ltransf, fb_treino=True)
+    ldct_item = lds[0]
+    assert 5 == ldct_item["x"].shape[0] and 2 == ldct_item["y"].shape[0]
+
+    lrede = um.constroi_rede(ldct)
+    llote = {ls: lt[None] for ls, lt in ldct_item.items()}
+    lperda = ut.calcula_perda(lrede, llote, dict(ldct, passos_rollout=2), None)
+    assert torch.isfinite(lperda)
+
+    # padrão: desligado (o pré-processamento do artigo)
+    assert not _hparams(fs_backend)["canal_mascara"]
+    assert (4, 8, 8) == um.transformacao_padrao(_hparams(fs_backend)).entrada(lnp_dbz).shape
 
 # -------------------------------------------------------------------------------------
 def test_preve_dbz_numero_de_entradas_errado(tmp_path):

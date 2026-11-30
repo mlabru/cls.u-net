@@ -5,7 +5,7 @@ Copyright (c) 1995-2026, Instituto de Controle do Espaço Aéreo
 
 test_untMonitor_untLatencia
 testes do monitor de skill em operação (verify.jsonl sintéticos gravados com o
-próprio unt_verify: janela móvel, contingência somada, alarme só com eventos
+próprio nwc_verify: janela móvel, contingência somada, alarme só com eventos
 suficientes, linha corrompida, <R>_<A>_monitor.json, códigos de saída) e do
 orçamento de latência (medição mínima e estimativas)
 
@@ -25,10 +25,12 @@ import numpy as np
 
 pytest.importorskip("torch")
 
+# nowcast comum (pacote cls_common, repo cls.common, via CLS_PYLIB)
+import cls_common.nowcast.nwc_verify as ov
+
 # model
 import untLatencia as nl
 import untMonitor as nm
-import work.unt_verify as ov
 
 # < helpers >----------------------------------------------------------------------------
 

@@ -37,9 +37,11 @@ import sys
 # numPy
 import numpy as np
 
+# nowcast comum (pacote cls_common, repo cls.common, via CLS_PYLIB)
+import cls_common.nowcast.nwc_backend_comum as obc
+
 # model
 import untMain as no
-import work.unt_backend_comum as obc
 
 # < helpers >----------------------------------------------------------------------------
 
@@ -94,7 +96,7 @@ def test_arg_parse_env_vars_definem_defaults(monkeypatch):
     assert "/env/catalog.db" == largs.catalog
     assert "/env/cappi" == largs.cappi_dir
 
-# < unt_catalog (via oc.*) >-------------------------------------------------------------
+# < nwc_catalog (via oc.*) >-------------------------------------------------------------
 
 def test_monta_caminho_cappi_segue_convencao():
     lpth = no.oc.monta_caminho_cappi("/cappi", "CGU", 400, 123)
@@ -245,7 +247,9 @@ def test_import_forca_matplotlib_agg_mesmo_com_display():
     # com DISPLAY o matplotlib escolheria QtAgg, e o Qt aborta nos processos
     # do Pool (worker morto -> Pool trava até o timeout do shell)
     ldct_env = {lk: lv for lk, lv in os.environ.items() if "MPLBACKEND" != lk}
-    ldct_env.update({"DISPLAY": ":0", "PYTHONPATH": str(pathlib.Path(no.__file__).parent)})
+    # apps/ e o pacote comum (CLS_PYLIB, como o cls_setup_pythonpath faz em produção)
+    ldct_env.update({"DISPLAY": ":0",
+                     "PYTHONPATH": f"{pathlib.Path(no.__file__).parent}:{os.environ['CLS_PYLIB']}"})
 
     lproc = subprocess.run([sys.executable, "-c",
                             "import untMain, matplotlib; print(matplotlib.get_backend())"],
@@ -435,7 +439,7 @@ def test_main_historico_verifica_leads_tardios(tmp_path, monkeypatch):
     assert 1.0 == ldct_v["por_lead"]["3"]["backends"]["rainnet"]["limiares"]["36"]["csi"]
 
     # as três previsões ficaram no histórico (nenhuma venceu: horizonte de 6 passos)
-    import work.unt_historico as uh
+    import cls_common.nowcast.nwc_historico as uh
     assert [ltimestamps[li + 3] for li in range(3)] == [
         lt.referencia for lt in uh.lista_previsoes(lpth_hist)]
     assert "nwc400v2" == uh.lista_previsoes(lpth_hist)[0].dados_referencia["preset"]

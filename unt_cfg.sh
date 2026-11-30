@@ -15,6 +15,9 @@
 # 25.oflow, que o ambiente de teste (cls.test/tst_setup.sh)
 # exporta; o cls.test ainda não tem o passo do 25.u-net. Não renomear.
 #
+# 2026.nov  mlabru  CLS_MAPA_CACHE exportada (= UNT_MAPA_CACHE): o cache do mapa é
+#                   lido por cls_common.nowcast.nwc_mapa, comum com o 25.oflow
+#
 # 2026.nov  mlabru  sobreposições locais só pelo cls.env (saíram o unt_cron.sh
 #                   e o unt_env.sh)
 #
@@ -120,8 +123,10 @@ UNT_STATE="${UNT_BASE}/state"
 UNT_TEMP="${UNT_BASE}/temp"
 
 # [env] cache das feições do mapa. Exportado porque quem o lê são os
-# processos Python (apps/work/unt_mapa.py).
+# processos Python: cls_common.nowcast.nwc_mapa lê CLS_MAPA_CACHE, que vem daqui
+# (o mesmo código serve o 25.oflow, com OFL_MAPA_CACHE)
 export UNT_MAPA_CACHE="${UNT_MAPA_CACHE:-${UNT_BASE}/cache/mapa}"
+export CLS_MAPA_CACHE="${UNT_MAPA_CACHE}"
 
 # < entrada: catálogo e CAPPIs do 27.nowcast >-----------------------------------------
 
